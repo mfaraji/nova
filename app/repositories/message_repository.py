@@ -1,0 +1,96 @@
+"""Message repository for database operations."""
+
+from typing import List
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models import Message
+from app.schemas import MessageRole
+from .base_repository import BaseRepository
+
+
+class MessageRepository(BaseRepository[Message]):
+    """Repository for message database operations."""
+    
+    def __init__(self, db_session: AsyncSession):
+        super().__init__(Message, db_session)
+    
+    async def get_messages_for_session(self, session_id: UUID, limit: int = 50) -> List[Message]:
+        """Get messages for a session ordered by seq_no."""
+        stmt = (
+            select(Message)
+            .where(Message.session_id == session_id)
+            .order_by(Message.seq_no)
+            .limit(limit)
+        )
+        result = await self.db.execute(stmt)
+        return list(result.scalars().all())
+    
+    async def get_next_seq_no(self, session_id: UUID) -> int:
+        """Get the next sequence number for a session."""
+        stmt = select(func.coalesce(func.max(Message.seq_no), 0)).where(
+            Message.session_id == session_id
+        )
+        result = await self.db.execute(stmt)
+        max_seq_no = result.scalar()
+        return max_seq_no + 1
+    
+    async def create_human_message(
+        self, 
+        session_id: UUID, 
+        content: str, 
+        seq_no: int, 
+        meta_data: dict
+    ) -> Message:
+        """Create a human message."""
+        message = Message(
+            session_id=session_id,
+            role=MessageRole.HUMAN,
+            content=content,
+            seq_no=seq_no,
+            meta_data=meta_data
+        )
+        return await self.create(message)
+    
+    async def create_ai_message(
+        self,
+        message_id: UUID,
+        session_id: UUID,
+        content: str,
+        seq_no: int,
+        meta_data: dict,
+        tool_name: str = None
+    ) -> Message:
+        """Create an AI message."""
+        message = Message(
+            id=message_id,
+            session_id=session_id,
+            role=MessageRole.AI,
+            content=content,
+            tool_name=tool_name,
+            seq_no=seq_no,
+            meta_data=meta_data
+        )
+        return await self.create(message)
+    
+    async def create_message(
+        self,
+        session_id: UUID,
+        role: MessageRole,
+        content: str,
+        seq_no: int,
+        meta_data: dict,
+        tool_name: str = None
+    ) -> Message:
+        """Create a message with any role."""
+        message = Message(
+            session_id=session_id,
+            role=role,
+            content=content,
+            tool_name=tool_name,
+            seq_no=seq_no,
+            meta_data=meta_data
+        )
+        return await self.create(message)

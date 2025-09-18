@@ -1,0 +1,202 @@
+"""LLM service for managing language model instances."""
+
+from typing import Dict, Literal, Optional
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import BaseMessage
+
+from app.config import settings
+from app.logging import get_logger
+
+logger = get_logger(__name__)
+
+# Type definitions
+ModelProvider = Literal["MOCK", "OPENAI", "VERTEX", "BEDROCK"]
+AgentType = Literal[
+    "supervisor", "memory_agent", "retrieval_agent", "research_agent", 
+    "react_agent", "grooming_agent", "standup_agent", "project_review_agent"
+]
+
+
+class MockChatModel(BaseChatModel):
+    """Mock chat model for development and testing."""
+    
+    @property
+    def _llm_type(self) -> str:
+        return "mock"
+    
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        """Generate a mock response."""
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from langchain_core.messages import AIMessage
+        
+        # Simple mock response
+        content = "This is a mock AI response for testing purposes."
+        message = AIMessage(content=content)
+        generation = ChatGeneration(message=message)
+        return ChatResult(generations=[generation])
+    
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        """Generate a mock response asynchronously."""
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from langchain_core.messages import AIMessage
+        
+        # Simple mock response
+        content = "This is a mock AI response for testing purposes."
+        message = AIMessage(content=content)
+        generation = ChatGeneration(message=message)
+        return ChatResult(generations=[generation])
+
+
+class LLMService:
+    """Service for managing LLM instances and interactions."""
+    
+    def __init__(self):
+        self._llm_cache: Dict[str, BaseChatModel] = {}
+    
+    def get_llm(self, agent_type: Optional[AgentType] = None) -> BaseChatModel:
+        """Get the configured LLM instance for a specific agent type."""
+        if agent_type:
+            return self.get_agent_llm(agent_type)
+        
+        # Fallback to default LLM
+        cache_key = f"default_{settings.model_provider}_{settings.model_name}"
+        if cache_key not in self._llm_cache:
+            self._llm_cache[cache_key] = self._create_llm(
+                settings.model_provider, 
+                settings.model_name
+            )
+        return self._llm_cache[cache_key]
+    
+    def get_agent_llm(self, agent_type: AgentType) -> BaseChatModel:
+        """Get the configured LLM instance for a specific agent."""
+        provider = getattr(settings, f"{agent_type}_provider")
+        model = getattr(settings, f"{agent_type}_model")
+        
+        cache_key = f"{agent_type}_{provider}_{model}"
+        if cache_key not in self._llm_cache:
+            self._llm_cache[cache_key] = self._create_llm(provider, model)
+            logger.info(f"Created {provider} LLM for {agent_type}: {model}")
+        
+        return self._llm_cache[cache_key]
+    
+    def _create_llm(self, provider: ModelProvider, model_name: str) -> BaseChatModel:
+        """Create LLM instance based on provider and model configuration."""
+        
+        if provider == "MOCK":
+            logger.info(f"Using mock LLM for {model_name}")
+            return MockChatModel()
+        
+        elif provider == "OPENAI":
+            if not settings.openai_enabled:
+                logger.warning("OpenAI not properly configured, falling back to mock")
+                return MockChatModel()
+            
+            try:
+                from langchain_openai import ChatOpenAI
+                llm = ChatOpenAI(
+                    model=model_name,
+                    api_key=settings.openai_api_key,
+                    max_tokens=settings.max_tokens,
+                    temperature=0.7
+                )
+                logger.info(f"Initialized OpenAI LLM: {model_name}")
+                return llm
+            except ImportError:
+                logger.error("langchain-openai not available, falling back to mock")
+                return MockChatModel()
+        
+        elif provider == "VERTEX":
+            if not settings.vertex_enabled:
+                logger.warning("Vertex AI not properly configured, falling back to mock")
+                return MockChatModel()
+            
+            try:
+                from langchain_google_vertexai import ChatVertexAI
+                llm = ChatVertexAI(
+                    model_name=model_name,
+                    project=settings.vertex_project_id,
+                    location=settings.vertex_location,
+                    max_output_tokens=settings.max_tokens,
+                    temperature=0.7
+                )
+                logger.info(f"Initialized Vertex AI LLM: {model_name}")
+                return llm
+            except ImportError:
+                logger.error("langchain-google-vertexai not available, falling back to mock")
+                return MockChatModel()
+        
+        elif provider == "BEDROCK":
+            if not settings.bedrock_enabled:
+                logger.warning("Bedrock not properly configured, falling back to mock")
+                return MockChatModel()
+            
+            try:
+                from langchain_aws import ChatBedrock
+                llm = ChatBedrock(
+                    model_id=model_name,
+                    region_name=settings.bedrock_region,
+                    credentials_profile_name=None,  # Use environment variables
+                    model_kwargs={
+                        "max_tokens": settings.max_tokens,
+                        "temperature": 0.7
+                    }
+                )
+                logger.info(f"Initialized Bedrock LLM: {model_name}")
+                return llm
+            except ImportError:
+                logger.error("langchain-aws not available, falling back to mock")
+                return MockChatModel()
+        
+        else:
+            logger.warning(f"Unknown model provider: {provider}, falling back to mock")
+            return MockChatModel()
+    
+    async def estimate_tokens(self, messages: list[BaseMessage]) -> int:
+        """Estimate token count for messages."""
+        # Simple estimation: ~4 characters per token
+        total_chars = sum(len(msg.content) for msg in messages)
+        return total_chars // 4
+    
+    async def estimate_cost(self, input_tokens: int, output_tokens: int, provider: ModelProvider = None, model_name: str = None) -> float:
+        """Estimate cost for token usage based on provider and model."""
+        if provider is None:
+            provider = settings.model_provider
+        if model_name is None:
+            model_name = settings.model_name
+            
+        if provider == "OPENAI":
+            # OpenAI pricing (rough estimates)
+            if "gpt-4o" in model_name.lower():
+                input_cost = input_tokens * 0.0025 / 1000  # $2.50 per 1M tokens
+                output_cost = output_tokens * 0.010 / 1000  # $10.00 per 1M tokens
+            elif "gpt-4" in model_name.lower():
+                input_cost = input_tokens * 0.030 / 1000  # $30.00 per 1M tokens
+                output_cost = output_tokens * 0.060 / 1000  # $60.00 per 1M tokens
+            else:  # gpt-3.5, gpt-4o-mini, etc.
+                input_cost = input_tokens * 0.0005 / 1000  # $0.50 per 1M tokens
+                output_cost = output_tokens * 0.0015 / 1000  # $1.50 per 1M tokens
+            return input_cost + output_cost
+            
+        elif provider == "VERTEX":
+            # Vertex AI pricing (rough estimates for Gemini)
+            input_cost = input_tokens * 0.00025 / 1000  # $0.25 per 1M tokens
+            output_cost = output_tokens * 0.0005 / 1000  # $0.50 per 1M tokens
+            return input_cost + output_cost
+            
+        elif provider == "BEDROCK":
+            # Bedrock pricing (rough estimates for Claude)
+            if "claude-3-5" in model_name.lower():
+                input_cost = input_tokens * 0.003 / 1000  # $3.00 per 1M tokens
+                output_cost = output_tokens * 0.015 / 1000  # $15.00 per 1M tokens
+            else:
+                input_cost = input_tokens * 0.0008 / 1000  # $0.80 per 1M tokens
+                output_cost = output_tokens * 0.0024 / 1000  # $2.40 per 1M tokens
+            return input_cost + output_cost
+        
+        # Mock or unknown providers
+        return 0.0
+
+
+# Global LLM service instance
+llm_service = LLMService()

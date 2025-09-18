@@ -1,0 +1,512 @@
+### Personal EM Agent API Testing
+### Base URL: http://localhost:8080
+
+### Health Check
+GET http://localhost:8080/healthz
+
+###
+
+### Configuration
+GET http://localhost:8080/config
+
+###
+
+### Detailed Health (All Integrations)
+GET http://localhost:8080/monitoring/health/detailed
+
+###
+
+### LangSmith Status
+GET http://localhost:8080/monitoring/langsmith
+
+###
+
+### ================================
+### ASSISTANTS API (LangGraph Compatible)
+### ================================
+
+### List Assistants
+GET http://localhost:8080/assistants
+
+###
+
+### Get Specific Assistant
+GET http://localhost:8080/assistants/em-agent
+
+###
+
+### ================================
+### THREADS API (LangGraph Compatible)
+### ================================
+
+### Create a new thread
+POST http://localhost:8080/threads
+Content-Type: application/json
+
+{
+  "title": "Agent Chat UI Thread",
+  "metadata": {
+    "source": "agent_chat_ui",
+    "purpose": "LangGraph compatibility"
+  }
+}
+
+###
+
+### List recent threads
+GET http://localhost:8080/threads?limit=10
+
+###
+
+### Get specific thread (replace with actual thread ID)
+GET http://localhost:8080/threads/{{thread_id}}
+
+###
+
+### Create a run (send message to thread)
+POST http://localhost:8080/threads/{{thread_id}}/runs
+Content-Type: application/json
+
+{
+  "assistant_id": "em-agent",
+  "input": {
+    "prompt": "Generate my daily standup summary"
+  },
+  "metadata": {
+    "source": "agent_chat_ui"
+  }
+}
+
+###
+
+### List runs for thread
+GET http://localhost:8080/threads/{{thread_id}}/runs
+
+###
+
+### Get thread messages in LangGraph format
+GET http://localhost:8080/threads/{{thread_id}}/messages
+
+###
+
+### Chat stream (for Agent Chat UI)
+GET http://localhost:8080/chat/stream?payload={"prompt":"Hello from Agent Chat UI","session_id":"{{thread_id}}"}
+
+###
+
+### ================================
+### SESSION MANAGEMENT (Original API)
+### ================================
+
+### Create a new session
+POST http://localhost:8080/sessions
+Content-Type: application/json
+
+{
+  "title": "Test Chat Session",
+  "metadata": {
+    "test": true,
+    "purpose": "API testing"
+  }
+}
+
+###
+
+### List recent sessions
+GET http://localhost:8080/sessions?limit=10
+
+###
+
+### Get specific session (replace with actual session ID)
+GET http://localhost:8080/sessions/{{session_id}}
+
+###
+
+### ================================
+### MESSAGE MANAGEMENT
+### ================================
+
+### Send a message (replace session_id with actual ID)
+POST http://localhost:8080/messages
+Content-Type: application/json
+Idempotency-Key: test-message-001
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Hello! Can you help me with my daily standup?",
+  "metadata": {
+    "test": "message_send"
+  }
+}
+
+###
+
+### Send message with memory trigger
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Please remember that I prefer morning meetings",
+  "metadata": {}
+}
+
+###
+
+### Send message with document search trigger
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Search confluence documents about API documentation",
+  "metadata": {}
+}
+
+###
+
+### Send message with grooming trigger
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Analyze backlog for grooming recommendations",
+  "metadata": {}
+}
+
+###
+
+### Send message with standup trigger
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Generate my daily standup summary",
+  "metadata": {}
+}
+
+###
+
+### Send message with project review trigger
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Generate project review with milestones and risks",
+  "metadata": {}
+}
+
+###
+
+### Send message with Google Drive search trigger
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Find google drive documents about project planning",
+  "metadata": {}
+}
+
+###
+
+### Send message with team metrics trigger
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Show me team metrics for this sprint",
+  "metadata": {}
+}
+
+###
+
+### Send message with Jira creation trigger
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Create a Jira ticket for fixing the login bug",
+  "metadata": {}
+}
+
+###
+
+### Get messages for a session (replace session_id with actual ID)
+GET http://localhost:8080/messages?session_id={{session_id}}&limit=50
+
+###
+
+### Test idempotency (same key should return cached result)
+POST http://localhost:8080/messages
+Content-Type: application/json
+Idempotency-Key: duplicate-test-123
+
+{
+  "session_id": "{{session_id}}",
+  "content": "This should be cached",
+  "metadata": {}
+}
+
+###
+
+### Test idempotency again (should return same result)
+POST http://localhost:8080/messages
+Content-Type: application/json
+Idempotency-Key: duplicate-test-123
+
+{
+  "session_id": "{{session_id}}",
+  "content": "This content should be ignored due to idempotency",
+  "metadata": {}
+}
+
+###
+
+### ================================
+### STREAMING (SSE)
+### ================================
+
+### Stream a message response (replace session_id and open in browser or SSE client)
+GET http://localhost:8080/stream?session_id={{session_id}}&message=Tell me about the project status
+
+###
+
+### ================================
+### SCHEDULER MANAGEMENT
+### ================================
+
+### Get scheduler status
+GET http://localhost:8080/scheduler/status
+
+###
+
+### List scheduled jobs
+GET http://localhost:8080/scheduler/jobs
+
+###
+
+### ================================
+### TESTING DIFFERENT AGENTS
+### ================================
+
+### Test Memory Agent
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Remember that I prefer async communication over meetings",
+  "metadata": {"test": "memory_agent"}
+}
+
+###
+
+### Test Retrieval Agent (Document Search)
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Search confluence for API documentation and requirements",
+  "metadata": {"test": "retrieval_agent"}
+}
+
+###
+
+### Test Research Agent (if enabled)
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Research best practices for microservices architecture",
+  "metadata": {"test": "research_agent"}
+}
+
+###
+
+### Test React Agent (General Task)
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Help me plan my development tasks for this week",
+  "metadata": {"test": "react_agent"}
+}
+
+###
+
+### ================================
+### INTEGRATION TESTING
+### ================================
+
+### Test with OpenAI (if API key configured)
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Analyze my team's current sprint progress and suggest improvements",
+  "metadata": {"test": "openai_integration"}
+}
+
+###
+
+### Test Jira Integration (mock if not configured)
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Search jira for high priority bugs in our current sprint",
+  "metadata": {"test": "jira_integration"}
+}
+
+###
+
+### Test Google Drive Integration (mock if not configured)
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "Find google drive documents about our technical architecture",
+  "metadata": {"test": "google_integration"}
+}
+
+###
+
+### ================================
+### ERROR TESTING
+### ================================
+
+### Test with non-existent session
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "content": "This should fail",
+  "metadata": {}
+}
+
+###
+
+### Test with invalid session ID format
+GET http://localhost:8080/sessions/invalid-uuid
+
+###
+
+### ================================
+### PERFORMANCE TESTING
+### ================================
+
+### Test with long message
+POST http://localhost:8080/messages
+Content-Type: application/json
+
+{
+  "session_id": "{{session_id}}",
+  "content": "This is a very long message to test how the system handles larger inputs. Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.",
+  "metadata": {"test": "long_message"}
+}
+
+###
+
+### ================================
+### VARIABLES FOR EASY TESTING
+### ================================
+
+### Example session ID (replace with actual from session creation response)
+# @session_id = d295a116-a8a6-4d63-8c2d-8f148cddf6a0
+
+### Example message ID (replace with actual from message response)
+# @message_id = 5eb75c17-f3e4-433c-a244-0cd06ac3912d
+
+### ================================
+### CURL EQUIVALENTS
+### ================================
+
+### Create session (curl)
+# curl -X POST http://localhost:8080/sessions \
+#   -H "Content-Type: application/json" \
+#   -d '{"title": "Test Session", "metadata": {"test": true}}'
+
+### Send message (curl)
+# curl -X POST http://localhost:8080/messages \
+#   -H "Content-Type: application/json" \
+#   -H "Idempotency-Key: test-123" \
+#   -d '{"session_id": "SESSION_ID", "content": "Hello!", "metadata": {}}'
+
+### Get messages (curl)
+# curl "http://localhost:8080/messages?session_id=SESSION_ID"
+
+### Stream messages (curl - for SSE testing)
+# curl -N "http://localhost:8080/stream?session_id=SESSION_ID&message=Hello%20streaming"
+
+### ================================
+### LANGSMITH INTEGRATION TESTING
+### ================================
+
+### Check LangSmith status
+GET http://localhost:8080/monitoring/langsmith
+
+###
+
+### ================================
+### AGENT CHAT UI CONFIGURATION
+### ================================
+
+### For Agent Chat UI .env file:
+# NEXT_PUBLIC_API_URL=http://localhost:8080
+# NEXT_PUBLIC_ASSISTANT_ID=em-agent
+
+### Test Agent Chat UI compatibility
+POST http://localhost:8080/threads
+Content-Type: application/json
+
+{
+  "title": "Agent Chat UI Test",
+  "metadata": {"source": "agent_chat_ui"}
+}
+
+### Then use the thread_id in Agent Chat UI
+
+###
+
+### ================================
+### OPENAPI DOCUMENTATION
+### ================================
+
+### Swagger UI (Interactive)
+# http://localhost:8080/docs
+
+### ReDoc (Clean Documentation)  
+# http://localhost:8080/redoc
+
+### OpenAPI JSON Specification
+GET http://localhost:8080/openapi.json
+
+###
+
+### ================================
+### NOTES
+### ================================
+
+# 1. Replace {{session_id}} and {{thread_id}} with actual IDs from creation responses
+# 2. For SSE streaming, use a proper SSE client or browser
+# 3. Idempotency keys prevent duplicate processing
+# 4. Check /config endpoint to see which agents/tools are enabled
+# 5. Scheduler jobs run automatically at configured times
+# 6. Mock responses are returned when integrations aren't configured
+# 7. LangSmith tracing is enabled - view traces at: https://smith.langchain.com/o/default/projects/p/pr-sunny-courtroom-64
+# 8. Use assistant_id "em-agent" and graph_id "em-agent-graph" for Agent Chat UI
+# 9. Both /sessions and /threads APIs available for backward compatibility
+# 10. /threads API is LangGraph Server compatible for Agent Chat UI integration
