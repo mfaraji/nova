@@ -1,299 +1,310 @@
 """Supervisor agent for intent classification and routing."""
 
-from typing import Dict, Any
+from typing import Any, Dict, List, Optional, Literal
+from pydantic import BaseModel, Field
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.language_models import BaseChatModel
 
-from app.config import settings
 from app.logging import get_logger
 from .state import AgentState
 
 logger = get_logger(__name__)
 
+AgentName = Literal[
+    "memory_agent", "retrieval_agent", "research_agent",
+    "grooming_agent", "standup_agent", "project_review_agent", "react_agent"
+]
 
-class SupervisorAgent:
-    """Supervisor agent that classifies user intent and routes to appropriate agents."""
+# Intent mapping to normalize LLM outputs to router-expected values
+INTENT_MAP = {
+    # Memory operations
+    "store_memory": "memory_operation",
+    "recall_memory": "memory_operation", 
+    "save_information": "memory_operation",
+    "remember": "memory_operation",
     
-    def __init__(self, llm: BaseChatModel):
-        self.llm = llm
+    # Document retrieval
+    "search_documents": "document_retrieval",
+    "find_documents": "document_retrieval",
+    "retrieve_information": "document_retrieval",
+    "lookup": "document_retrieval",
+    
+    # Research operations
+    "web_research": "research",
+    "external_research": "research",
+    "investigate": "research",
+    
+    # Jira operations
+    "backlog_grooming": "grooming",
+    "prioritization": "grooming",
+    "standup_summary": "standup",
+    "daily_standup": "standup",
+    "project_analysis": "project_review",
+    "risk_assessment": "project_review",
+    
+    # General operations
+    "content_creation": "general",
+    "writing": "general",
+    "planning": "general",
+    "coding": "general",
+    
+    # Meta operations
+    "capabilities": "capabilities",
+    "identity": "identity",
+    
+    # Error states
+    "error": "error",
+    "unclear_request": "clarification_needed",
+    "incomplete_memory_request": "clarification_needed",
+    "ambiguous": "clarification_needed",
+}
+
+# Pydantic schemas for structured output
+class SupervisorDecision(BaseModel):
+    """Structured output for supervisor routing decisions."""
+    
+    agent: Literal[
+        "memory_agent", 
+        "retrieval_agent", 
+        "research_agent", 
+        "react_agent",
+        "grooming_agent", 
+        "standup_agent", 
+        "project_review_agent",
+        "clarification"
+    ] = Field(description="The agent to route to, or 'clarification' if unclear")
+    
+    intent: str = Field(description="The classified user intent (e.g., 'store_memory', 'search_documents', 'capabilities')")
+    
+    clarify_question: Optional[str] = Field(
+        default=None, 
+        description="Clarifying question to ask user if intent is unclear (only when agent='clarification')"
+    )
+    reason: str = Field(description="Brief explanation of why this agent was chosen")
+
+
+async def supervisor_node(
+    state: AgentState, 
+    config: Dict[str, Any] = None,
+    *,
+    llm: BaseChatModel,
+    enabled_agents: List[str]
+) -> Dict[str, Any]:
+    """Pure supervisor node that classifies user intent and decides routing.
+    
+    This is a pure function that:
+    - Takes immutable inputs (state, injected dependencies)
+    - Returns partial state updates as a dictionary
+    - Has no side effects (except logging for observability)
+    - Does not mutate input objects
+    - NEVER adds acknowledgment messages (avoids mixed responsibilities)
+    - Uses deterministic routing (temperature=0) for consistent decisions
+    
+    Args:
+        state: Current agent state (MessagesState with automatic message handling)
+        config: LangGraph config for per-run metadata (unused by supervisor)
+        llm: LLM instance for intent classification (injected via partial)
+        enabled_agents: List of enabled agent names (injected via partial)
         
-    async def classify_intent(self, state: AgentState) -> Dict[str, Any]:
-        """Classify user intent and decide which agent should handle the request."""
-        
-        if not state.messages:
-            state.add_error("No messages to process")
-            return {"next_agent": "react_agent"}
-        
-        # Get the latest human message
-        human_messages = [msg for msg in state.messages if isinstance(msg, HumanMessage)]
+    Returns:
+        Dict with updated state fields: current_intent, supervisor_decision
+        ONLY adds messages for clarification - otherwise completely silent to let specialist agents craft first response
+    """
+    
+    if not state.messages:
+        logger.error("No messages to process")
+        return {
+            "current_intent": "error",
+            "supervisor_decision": "react_agent"
+        }
+    
+    # MessagesState automatically handles message history - get the latest message
+    latest_message = state.messages[-1]
+    
+    # Ensure we have a human message to process
+    if not isinstance(latest_message, HumanMessage):
+        # Find the most recent human message
+        human_messages = [msg for msg in reversed(state.messages) if isinstance(msg, HumanMessage)]
         if not human_messages:
-            state.add_error("No human messages found")
-            return {"next_agent": "react_agent"}
-            
-        latest_message = human_messages[-1].content
-        
-        # For mock mode, use simple keyword-based routing
-        if settings.supervisor_provider == "MOCK":
-            return self._mock_classify_intent(latest_message, state)
-        
-        # For real LLM, use sophisticated classification
-        return await self._llm_classify_intent(latest_message, state)
+            logger.error("No human messages found")
+            return {
+                "current_intent": "error", 
+                "supervisor_decision": "react_agent"
+            }
+        latest_message = human_messages[0]
     
-    def _mock_classify_intent(self, message: str, state: AgentState) -> Dict[str, Any]:
-        """Mock intent classification using simple keywords."""
-        message_lower = message.lower()
-        
-        # Capabilities / what can you do
-        if any(phrase in message_lower for phrase in [
-            "what can you do", "what do you do", "capabilities", "what are your capabilities",
-            "help you with", "how can you help", "what you can do"
-        ]):
-            state.current_intent = "capabilities"
-            state.supervisor_decision = "capabilities"
-            state.final_response = (
-                "I can help with:\n"
-                "- Memory: save and recall notes, facts, decisions.\n"
-                "- Retrieval: search Confluence/Google Drive/Jira (if connected).\n"
-                "- ReAct: draft/edit text, summarize, plan, code, and general tasks.\n"
-                "- Specialist (if enabled): backlog grooming, standups, project reviews.\n\n"
-                "Tell me what you want to do, and I’ll route it."
-            )
-            logger.debug("Supervisor responding with capabilities overview")
-            return {
-                "current_intent": "capabilities",
-                "supervisor_decision": "capabilities",
-                "final_response": state.final_response,
-                "messages": state.messages,
-                "session_id": state.session_id,
-                "user_id": state.user_id,
-                "current_agent": "supervisor",
-                "token_count": state.token_count,
-                "errors": state.errors
-            }
+    # Use LLM-based classification for consistent routing
+    return await _llm_classify_intent_node(latest_message.content, llm, enabled_agents)
 
-        # Identity / personality - "what are you", "who are you"
-        if any(phrase in message_lower for phrase in [
-            "what are you", "who are you", "what is your role", "what's your role",
-            "introduce yourself", "tell me about yourself"
-        ]):
-            state.current_intent = "identity"
-            state.supervisor_decision = "identity"
-            state.final_response = (
-                "I'm your AI project assistant. I triage requests, route them to the right specialist, "
-                "and help with memory, document retrieval, planning, writing, and Jira workflows. "
-                "Ask me for anything—from saving a note to drafting a plan—and I’ll get it done."
-            )
-            logger.debug("Supervisor responding with identity/personality overview")
-            return {
-                "current_intent": "identity",
-                "supervisor_decision": "identity",
-                "final_response": state.final_response,
-                "messages": state.messages,
-                "session_id": state.session_id,
-                "user_id": state.user_id,
-                "current_agent": "supervisor",
-                "token_count": state.token_count,
-                "errors": state.errors
-            }
-        
-        # Memory operations
-        if any(keyword in message_lower for keyword in ["remember", "save", "recall", "memory"]):
-            state.current_intent = "memory_operation"
-            state.supervisor_decision = "memory_agent"
-            logger.debug(f"Supervisor routing to memory_agent for: {message[:50]}...")
-            return {"next_agent": "memory_agent"}
-        
-        # Document retrieval
-        if any(keyword in message_lower for keyword in ["document", "confluence", "gdrive", "search docs", "search confluence"]):
-            # Always allow retrieval agent for testing (even if integrations not configured)
-            state.current_intent = "document_retrieval"
-            state.supervisor_decision = "retrieval_agent"
-            logger.debug(f"Supervisor routing to retrieval_agent for: {message[:50]}...")
-            return {"next_agent": "retrieval_agent"}
-        
-        # Research
-        if any(keyword in message_lower for keyword in ["research", "web search", "look up", "find online"]):
-            if settings.research_enabled:
-                state.current_intent = "research"
-                state.supervisor_decision = "research_agent"
-                logger.debug(f"Supervisor routing to research_agent for: {message[:50]}...")
-                return {"next_agent": "research_agent"}
-        
-        # Specialist workflows
-        if any(keyword in message_lower for keyword in ["groom", "grooming", "backlog", "priority"]):
-            # Always allow grooming agent for testing
-            state.current_intent = "grooming"
-            state.supervisor_decision = "grooming_agent"
-            logger.debug(f"Supervisor routing to grooming_agent for: {message[:50]}...")
-            return {"next_agent": "grooming_agent"}
-                
-        if any(keyword in message_lower for keyword in ["standup", "daily", "yesterday", "today", "blocked"]):
-            # Always allow standup agent for testing
-            state.current_intent = "standup"
-            state.supervisor_decision = "standup_agent"
-            logger.debug(f"Supervisor routing to standup_agent for: {message[:50]}...")
-            return {"next_agent": "standup_agent"}
-                
-        if any(keyword in message_lower for keyword in ["project review", "milestone", "progress", "risk"]):
-            # Always allow project review agent for testing
-            state.current_intent = "project_review"
-            state.supervisor_decision = "project_review_agent"
-            logger.debug(f"Supervisor routing to project_review_agent for: {message[:50]}...")
-            return {"next_agent": "project_review_agent"}
-        
-        # Default to react agent for general tasks
-        state.current_intent = "general_task"
-        state.supervisor_decision = "react_agent"
-        logger.debug(f"Supervisor routing to react_agent (default) for: {message[:50]}...")
-        return {"next_agent": "react_agent"}
+
+async def _llm_classify_intent_node(message: str, llm: BaseChatModel, enabled_agents: List[str] = None) -> Dict[str, Any]:
+    """LLM-based intent classification using structured output with deterministic routing.
     
-    async def _llm_classify_intent(self, message: str, state: AgentState) -> Dict[str, Any]:
-        """Use LLM for sophisticated intent classification."""
-        # Fast-path: capability questions (avoid LLM roundtrip)
-        lower_msg = message.lower()
-        if any(phrase in lower_msg for phrase in [
-            "what can you do", "what do you do", "capabilities", "what are your capabilities",
-            "help you with", "how can you help", "what you can do"
-        ]):
-            state.current_intent = "capabilities"
-            state.supervisor_decision = "capabilities"
-            state.final_response = (
-                "I can help with:\n"
-                "- Memory: save and recall notes, facts, decisions.\n"
-                "- Retrieval: search Confluence/Google Drive/Jira (if connected).\n"
-                "- ReAct: draft/edit text, summarize, plan, code, and general tasks.\n"
-                "- Specialist (if enabled): backlog grooming, standups, project reviews.\n\n"
-                "Tell me what you want to do, and I’ll route it."
-            )
-            logger.debug("Supervisor responding with capabilities overview (LLM fast-path)")
-            return {
-                "current_intent": "capabilities",
-                "supervisor_decision": "capabilities",
-                "final_response": state.final_response,
-                "messages": state.messages,
-                "session_id": state.session_id,
-                "user_id": state.user_id,
-                "current_agent": "supervisor",
-                "token_count": state.token_count,
-                "errors": state.errors
-            }
+    LLM is pre-configured with temperature=0 at graph build time for consistent routing.
+    """
+    
+    if enabled_agents is None:
+        enabled_agents = []
+    
+    # Fast-path: capability questions - route to react_agent to handle
+    lower_msg = message.lower()
+    if any(phrase in lower_msg for phrase in [
+        "what can you do", "what do you do", "capabilities", "what are your capabilities",
+        "help you with", "how can you help", "what you can do"
+    ]):
+        logger.debug("Supervisor routing capabilities question to react_agent")
+        decision = SupervisorDecision(
+            agent="react_agent",
+            intent="capabilities",
+            reason="User is asking about system capabilities"
+        )
+        return await _process_supervisor_decision(decision, message, llm, enabled_agents)
 
-        # Fast-path: identity/personality questions
-        if any(phrase in lower_msg for phrase in [
-            "what are you", "who are you", "what is your role", "what's your role",
-            "introduce yourself", "tell me about yourself"
-        ]):
-            state.current_intent = "identity"
-            state.supervisor_decision = "identity"
-            state.final_response = (
-                "I'm your AI project assistant. I triage requests, route them to the right specialist, "
-                "and help with memory, document retrieval, planning, writing, and Jira workflows. "
-                "Ask me for anything—from saving a note to drafting a plan—and I’ll get it done."
-            )
-            logger.debug("Supervisor responding with identity/personality overview (LLM fast-path)")
-            return {
-                "current_intent": "identity",
-                "supervisor_decision": "identity",
-                "final_response": state.final_response,
-                "messages": state.messages,
-                "session_id": state.session_id,
-                "user_id": state.user_id,
-                "current_agent": "supervisor",
-                "token_count": state.token_count,
-                "errors": state.errors
-            }
+    # Fast-path: identity/personality questions - route to react_agent to handle
+    if any(phrase in lower_msg for phrase in [
+        "what are you", "who are you", "what is your role", "what's your role",
+        "introduce yourself", "tell me about yourself"
+    ]):
+        logger.debug("Supervisor routing identity question to react_agent")
+        decision = SupervisorDecision(
+            agent="react_agent",
+            intent="identity",
+            reason="User is asking about system identity"
+        )
+        return await _process_supervisor_decision(decision, message, llm, enabled_agents)
 
-        # Build available agents list
-        available_agents = []
-        if settings.jira_enabled or settings.confluence_enabled or settings.google_enabled:
-            available_agents.append("retrieval_agent - for accessing documents and data")
-        if settings.research_enabled:
-            available_agents.append("research_agent - for web research and external information")
-        if settings.jira_enabled:
-            available_agents.extend([
-                "grooming_agent - for backlog grooming and prioritization",
-                "standup_agent - for daily standup summaries",
-                "project_review_agent - for project progress and risk analysis"
-            ])
-        available_agents.extend([
-            "memory_agent - for saving and recalling information",
-            "react_agent - for general tasks and writing operations"
-        ])
-        
-        system_prompt = f"""You are a supervisor agent that classifies user intents and routes them to the appropriate specialist agent.
+    # Agent descriptions for prompt
+    AGENT_DESCRIPTIONS = {
+        "memory_agent": "for saving and recalling information",
+        "retrieval_agent": "for accessing documents and data from Confluence/Google Drive/Jira",
+        "research_agent": "for web research and external information",
+        "grooming_agent": "for backlog grooming and prioritization",
+        "standup_agent": "for daily standup summaries",
+        "project_review_agent": "for project progress and risk analysis",
+        "react_agent": "for general tasks and writing operations"
+    }
+    
+    # Build available agents list with descriptions for prompt
+    available_agents_list = []
+    for agent_name in enabled_agents:
+        description = AGENT_DESCRIPTIONS.get(agent_name, "for specialized tasks")
+        available_agents_list.append(f"{agent_name} - {description}")
+    
+    # Always include react_agent if not already present
+    if "react_agent" not in enabled_agents:
+        available_agents_list.append("react_agent - for general tasks and writing operations")
+    
+    system_prompt = f"""You are a supervisor agent that classifies user intents and routes them to the appropriate specialist agent.
 
 Available agents:
-{chr(10).join(f'- {agent}' for agent in available_agents)}
+{chr(10).join(f'- {agent}' for agent in available_agents_list)}
 
-Analyze the user's message and determine which agent should handle it. Consider:
-1. What type of task is being requested?
-2. What data sources or integrations are needed?
-3. Whether this requires reading vs writing operations?
+Decision rules:
+- Route to memory_agent when the user wants to store, save, or update persistent user/project facts or preferences (even if phrased informally).
+- Route to retrieval_agent when the user wants to find or read existing information from tools like Confluence/Google Drive/Jira.
+- Route to react_agent for drafting, editing, summarizing, planning, coding, or general tasks that create content or transform text.
+- Route to specialist agents when the request clearly matches their domain and they are enabled.
+- If intent is unclear, set agent to 'clarification' and provide a clarify_question.
 
-If the user's intent is clear, respond with just the agent name (e.g., "memory_agent", "retrieval_agent", etc.).
+Examples:
+User: "Remember my Jira project key is DE."
+→ agent: memory_agent, intent: store_memory, reason: User wants to store project information
 
-If the user's intent is unclear or ambiguous, respond with "CLARIFY:" followed by a brief, friendly question. Keep it concise and conversational. For example:
-- "CLARIFY: I can help you with these functions, let me know if you need more details about any of them."
-- "CLARIFY: What would you like me to help you with today?"
-- "CLARIFY: Are you looking to save information, retrieve something, or need help with a task?"
+User: "Search Confluence for the deployment guide."
+→ agent: retrieval_agent, intent: search_documents, reason: User wants to find existing documentation
 
-Keep clarifying questions short, friendly, and professional."""
+User: "Draft an email to the team about tomorrow's release."
+→ agent: react_agent, intent: content_creation, reason: User wants to create written content
 
-        messages = [
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=f"User message: {message}")
-        ]
+User: "help"
+→ agent: clarification, intent: unclear_request, clarify_question: What would you like me to help you with today?, reason: Request is too vague to route
+
+User: "Remember this."
+→ agent: clarification, intent: incomplete_memory_request, clarify_question: What should I store? Please provide a label and value., reason: Memory request lacks specific information
+
+Always provide a clear reason for your routing decision."""
+
+    messages = [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=f"User message: {message}")
+    ]
+    
+    try:
+        # LLM already has temperature=0 bound at graph build time
+        # Use structured output with the injected LLM
+        structured_llm = llm.with_structured_output(SupervisorDecision)
+        decision = await structured_llm.ainvoke(messages)
         
-        try:
-            response = await self.llm.ainvoke(messages)
-            response_content = response.content.strip()
-            
-            # Check if supervisor is asking for clarification
-            if response_content.upper().startswith("CLARIFY:"):
-                clarifying_question = response_content[8:].strip()  # Remove "CLARIFY:" prefix
-                
-                # Set state to indicate clarification needed
-                state.current_intent = "clarification_needed"
-                state.supervisor_decision = "clarification"
-                state.final_response = clarifying_question
-                state.add_tokens(len(response.content))
-                
-                logger.debug(f"Supervisor requesting clarification: {clarifying_question}")
-                
-                # Return the full state with the clarifying question
-                return {
-                    "current_intent": "clarification_needed",
-                    "supervisor_decision": "clarification", 
-                    "final_response": clarifying_question,
-                    "messages": state.messages,
-                    "session_id": state.session_id,
-                    "user_id": state.user_id,
-                    "current_agent": "supervisor",
-                    "token_count": state.token_count + len(response.content),
-                    "errors": state.errors
-                }
-            
-            # Normal agent routing
-            agent_choice = response_content.lower()
-            
-            # Validate agent choice
-            valid_agents = [
-                "memory_agent", "retrieval_agent", "research_agent", 
-                "grooming_agent", "standup_agent", "project_review_agent", "react_agent"
-            ]
-            
-            if agent_choice not in valid_agents:
-                logger.warning(f"Invalid agent choice '{agent_choice}', defaulting to react_agent")
-                agent_choice = "react_agent"
-            
-            state.current_intent = "llm_classified"
-            state.supervisor_decision = agent_choice
-            state.add_tokens(len(response.content))
-            
-            return {"next_agent": agent_choice}
-            
-        except Exception as e:
-            logger.error(f"Error in LLM intent classification: {e}")
-            state.add_error(f"Supervisor classification failed: {e}")
-            return {"next_agent": "react_agent"}
+        logger.debug(f"Supervisor decision: {decision}")
+        return await _process_supervisor_decision(decision, message, llm, enabled_agents)
+        
+    except Exception as e:
+        logger.error(f"Error in LLM intent classification: {e}")
+        # Fallback decision
+        fallback_decision = SupervisorDecision(
+            agent="react_agent",
+            intent="error",
+            reason=f"Error in classification: {e}"
+        )
+        return await _process_supervisor_decision(fallback_decision, message, llm, enabled_agents)
+
+
+async def _process_supervisor_decision(decision: SupervisorDecision, user_message: str, llm: BaseChatModel, enabled_agents: List[str] = None) -> Dict[str, Any]:
+    """Pure function to process supervisor decision and return state updates.
+    
+    Does not mutate the input decision object - creates new values as needed.
+    Normalizes intent values using INTENT_MAP to match router expectations.
+    """
+    
+    # Handle clarification requests - ONLY time supervisor adds a message
+    if decision.agent == "clarification":
+        # Pure function: don't mutate decision object
+        clarify_question = decision.clarify_question or "Could you please provide more details about what you'd like me to help with?"
+        
+        # Normalize intent for clarification
+        normalized_intent = INTENT_MAP.get(decision.intent, decision.intent)
+        
+        logger.debug(f"Supervisor requesting clarification: {clarify_question}")
+        return {
+            "current_intent": normalized_intent,
+            "supervisor_decision": "clarification",
+            "messages": [AIMessage(content=clarify_question)]
+        }
+    
+    # Build valid agents set from enabled agents list
+    if enabled_agents is None:
+        enabled_agents = []
+    
+    # No parsing needed - enabled_agents contains simple agent names
+    valid_agents = set(enabled_agents)
+    
+    # Always include react_agent as fallback
+    valid_agents.add("react_agent")
+    
+    # Pure function: create new values instead of mutating
+    if decision.agent not in valid_agents:
+        logger.warning(f"Invalid agent choice '{decision.agent}' not in valid agents {sorted(valid_agents)}, defaulting to react_agent")
+        final_agent = "react_agent"
+        raw_intent = decision.intent
+        final_reason = f"Invalid agent choice '{decision.agent}', defaulted to react_agent"
+    else:
+        final_agent = decision.agent
+        raw_intent = decision.intent
+        final_reason = decision.reason
+        logger.debug(f"Agent choice '{decision.agent}' validated against enabled agents {sorted(valid_agents)}")
+    
+    # Normalize intent using mapping
+    final_intent = INTENT_MAP.get(raw_intent, raw_intent)
+    if final_intent != raw_intent:
+        logger.debug(f"Intent normalized: '{raw_intent}' -> '{final_intent}'")
+    
+    # For normal routing: ONLY update state, no messages
+    # Supervisor stays completely silent - specialist agent crafts the first response
+    # This avoids mixed responsibilities and turn-counting confusion
+    logger.info(f"Final routing decision: {final_agent} - {final_reason} (intent: {final_intent})")
+    return {
+        "current_intent": final_intent,
+        "supervisor_decision": final_agent
+        # NO messages - specialist agent has full control of first response
+    }

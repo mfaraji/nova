@@ -1,398 +1,352 @@
-"""Core agent implementations."""
+"""Core agent subgraph implementations."""
 
 from typing import Any, Dict, List
-from uuid import UUID
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, SystemMessage
+from langgraph.graph import StateGraph, END
+from langgraph.prebuilt import ToolNode
 
-from app.config import settings
 from app.logging import get_logger
-from app.models import AsyncSessionLocal, Memory
-from app.repositories.session_repository import SessionRepository
-from app.repositories.message_repository import MessageRepository
-from app.services.tools import (
-    get_jira_tools,
-    get_confluence_tools,
-    get_google_tools,
-    get_linearb_tools
+from .state import AgentState, stop_condition
+from .utils import (
+    retry_coroutine,
+    report_error,
+    create_finalizer_node,
+    exceeded_budget
 )
-from .state import Action, AgentState, Plan
 
 logger = get_logger(__name__)
 
 
-class MemoryAgent:
-    """Agent for managing user and project memories."""
+def create_agent_subgraph(
+    agent_name: str,
+    llm: BaseChatModel,
+    tools: List[Any],
+    system_prompt: str
+) -> StateGraph:
+    """Factory function to create agent subgraphs with model → ToolNode → model flow."""
     
-    def __init__(self, llm: BaseChatModel):
-        self.llm = llm
-    
-    async def process(self, state: AgentState) -> Dict[str, Any]:
-        """Process memory operations (CRUD)."""
-        state.increment_step()
-        state.current_agent = "memory_agent"
-        
-        # For now, implement basic memory operations
-        # This will be enhanced when we have actual memory storage
-        
-        latest_message = state.messages[-1].content if state.messages else ""
-        
-        if settings.model_provider == "MOCK":
-            result = {
-                "operation": "mock_memory",
-                "message": f"Memory operation processed for: {latest_message[:100]}...",
-                "memories_found": 0
-            }
-        else:
-            # TODO: Implement real memory operations with LLM
-            result = {"operation": "placeholder", "message": "Memory operations not yet implemented"}
-        
-        state.memory_result = result
-        state.final_response = f"Memory: {result['message']}"
-        
-        logger.debug(f"Memory agent processed request for session {state.session_id}")
-        return {"memory_result": result}
-
-
-class RetrievalAgent:
-    """Agent for retrieving documents from Confluence and Google Drive."""
-    
-    def __init__(self, llm: BaseChatModel):
-        self.llm = llm
-        self.tools = []
-        self.tools.extend(get_confluence_tools())
-        self.tools.extend(get_google_tools())
-    
-    async def process(self, state: AgentState) -> Dict[str, Any]:
-        """Process document retrieval requests."""
-        state.increment_step()
-        state.current_agent = "retrieval_agent"
-        
-        latest_message = state.messages[-1].content if state.messages else ""
-        
-        # Use LangChain Community tools directly
-        results = []
-        
-        # Execute search tools
-        for tool in self.tools:
-            if "search" in tool.name.lower():
-                try:
-                    tool_result = await tool.arun(latest_message)
-                    results.append({
-                        "tool": tool.name,
-                        "result": tool_result
-                    })
-                except Exception as e:
-                    logger.error(f"Tool {tool.name} failed: {e}")
-                    results.append({
-                        "tool": tool.name,
-                        "error": str(e)
-                    })
-        
-        # Combine results
-        if results:
-            combined_result = "Document search results:\n\n"
-            for result in results:
-                if "error" in result:
-                    combined_result += f"**{result['tool']}:** Error - {result['error']}\n\n"
-                else:
-                    combined_result += f"**{result['tool']}:**\n{result['result']}\n\n"
-            
-            state.final_response = combined_result
-        else:
-            state.final_response = f"No document retrieval tools available for: {latest_message}"
-        
-        state.retrieval_result = {
-            "query": latest_message,
-            "tools_used": [r["tool"] for r in results],
-            "results": results
-        }
-        
-        logger.debug(f"Retrieval agent processed request for session {state.session_id}")
-        return {"retrieval_result": state.retrieval_result}
-
-
-class ResearchAgent:
-    """Agent for external web research."""
-    
-    def __init__(self, llm: BaseChatModel):
-        self.llm = llm
-    
-    async def process(self, state: AgentState) -> Dict[str, Any]:
-        """Process research requests."""
-        state.increment_step()
-        state.current_agent = "research_agent"
-        
-        if not settings.research_enabled:
-            state.add_error("Research is not enabled")
-            return {"research_result": {"error": "Research disabled"}}
-        
-        latest_message = state.messages[-1].content if state.messages else ""
-        
-        # Mock research for now
-        result = {
-            "query": latest_message,
-            "sources": ["web_search"],
-            "summary": f"Research summary for: {latest_message[:100]}...",
-            "message": "Research completed (mock)"
-        }
-        
-        state.research_result = result
-        state.final_response = f"Research: {result['summary']}"
-        
-        logger.debug(f"Research agent processed request for session {state.session_id}")
-        return {"research_result": result}
-
-
-class ReactAgent:
-    """ReAct agent for general tasks and write operations."""
-    
-    def __init__(self, llm: BaseChatModel):
-        self.llm = llm
-        self.tools = []
-        self.tools.extend(get_jira_tools())
-        self.tools.extend(get_confluence_tools()) 
-        self.tools.extend(get_google_tools())
-        self.tools.extend(get_linearb_tools())
-    
-    async def process(self, state: AgentState) -> Dict[str, Any]:
-        """Process general tasks and execute write operations."""
-        state.increment_step()
-        state.current_agent = "react_agent"
-        
-        latest_message = state.messages[-1].content if state.messages else ""
-        
-        # Check execution limits
-        if state.has_exceeded_limits(settings.max_steps, settings.max_tokens, settings.cost_cap_usd):
-            state.add_error("Execution limits exceeded")
-            state.final_response = "Sorry, I've reached the execution limits for this session."
-            return {"final_response": state.final_response}
-        
-        # Use LangChain Community tools directly
-        message_lower = latest_message.lower()
-        
-        # Determine which tools to use based on request
-        tool_results = []
-        
-        # For read operations, execute immediately
-        if any(keyword in message_lower for keyword in ["search", "find", "get", "show", "list"]):
-            for tool in self.tools:
-                if any(search_word in tool.name.lower() for search_word in ["search", "get", "metrics"]):
-                    try:
-                        # Execute read-only tools
-                        if "jira" in tool.name and "jira" in message_lower:
-                            result = await tool.arun(latest_message)
-                            tool_results.append(f"**{tool.name}:** {result}")
-                        elif "confluence" in tool.name and ("confluence" in message_lower or "document" in message_lower):
-                            result = await tool.arun(latest_message)
-                            tool_results.append(f"**{tool.name}:** {result}")
-                        elif "google" in tool.name and ("google" in message_lower or "drive" in message_lower):
-                            result = await tool.arun(latest_message)
-                            tool_results.append(f"**{tool.name}:** {result}")
-                        elif "linearb" in tool.name and ("metrics" in message_lower or "team" in message_lower):
-                            result = await tool.arun("default")
-                            tool_results.append(f"**{tool.name}:** {result}")
-                    except Exception as e:
-                        logger.error(f"Tool {tool.name} failed: {e}")
-                        tool_results.append(f"**{tool.name}:** Error - {str(e)}")
-        
-        # For write operations, create actions for approval
-        actions = []
-        if any(keyword in message_lower for keyword in ["create", "update", "edit", "modify"]):
-            if "jira" in message_lower:
-                actions.append(Action(
-                    tool_name="jira_create_issue",
-                    parameters={"summary": f"Issue from chat: {latest_message[:100]}", "description": latest_message},
-                    description="Create Jira issue based on request",
-                    requires_approval=True
-                ))
-            
-            if "confluence" in message_lower or "page" in message_lower:
-                actions.append(Action(
-                    tool_name="confluence_create_page",
-                    parameters={"title": f"Page from chat", "content": latest_message},
-                    description="Create Confluence page based on request",
-                    requires_approval=True
-                ))
-        
-        state.actions_to_execute = actions
-        
-        # Format response
-        if tool_results:
-            state.final_response = "\n\n".join(tool_results)
-        elif actions:
-            action_descriptions = [action.description for action in actions]
-            state.final_response = f"I can help with: {', '.join(action_descriptions)}. These actions require approval."
-        else:
-            state.final_response = f"I understand your request: {latest_message}. No specific tools were triggered."
-        
-        logger.debug(f"ReAct agent processed request for session {state.session_id}")
-        return {"final_response": state.final_response}
-
-
-# Specialist agents (return Plans, don't execute directly)
-class GroomingAgent:
-    """Specialist agent for backlog grooming."""
-    
-    def __init__(self, llm: BaseChatModel):
-        self.llm = llm
-        self.jira_tools = get_jira_tools()
-    
-    async def process(self, state: AgentState) -> Dict[str, Any]:
-        """Analyze backlog and return grooming plan."""
-        state.increment_step()
-        state.current_agent = "grooming_agent"
-        
-        # Get backlog from Jira using LangChain tools
-        backlog_result = None
-        if self.jira_tools:
-            # Find Jira search tool
-            jira_search_tool = next((tool for tool in self.jira_tools if "search" in tool.name.lower()), None)
-            if jira_search_tool:
-                try:
-                    backlog_result = await jira_search_tool.arun("project = YOUR_PROJECT AND status = 'To Do' ORDER BY priority DESC")
-                except Exception as e:
-                    logger.error(f"Jira backlog search failed: {e}")
-                    backlog_result = None
-            
-        if backlog_result and "error" not in str(backlog_result):
-            # Analyze real backlog and create recommendations
-            actions = []
-            
-            # Example grooming actions based on backlog analysis
-            actions.append(Action(
-                tool_name="jira_search",
-                parameters={"jql": "project = YOUR_PROJECT AND priority = Highest AND status = 'To Do'"},
-                description="Review highest priority items for sprint planning",
-                requires_approval=False  # Read-only
-            ))
-            
-            actions.append(Action(
-                tool_name="jira_update_issue",
-                parameters={"issue_key": "EXAMPLE-123", "priority": "High"},
-                description="Update priority based on grooming analysis",
-                requires_approval=True
-            ))
-            
-            plan = Plan(
-                summary="Backlog grooming analysis using Jira tools",
-                actions=actions,
-                reasoning="Analyzed current backlog using LangChain Jira tools",
-                estimated_impact="medium",
-                requires_approval=True
-            )
-        else:
-            # Mock grooming analysis when Jira not configured
-            actions = [
-                Action(
-                    tool_name="jira_update",
-                    parameters={"issue_key": "MOCK-123", "priority": "High"},
-                    description="Update ticket priority (mock - Jira not configured)",
-                    requires_approval=True
-                ),
-                Action(
-                    tool_name="jira_create",
-                    parameters={"summary": "Missing acceptance criteria", "issue_type": "Task"},
-                    description="Create task for missing criteria (mock)",
-                    requires_approval=True
-                )
-            ]
-            
-            plan = Plan(
-                summary="Mock backlog grooming recommendations",
-                actions=actions,
-                reasoning="Mock analysis - configure Jira for real grooming",
-                estimated_impact="medium",
-                requires_approval=True
-            )
-        
-        state.specialist_plan = plan
-        state.final_response = f"Grooming analysis complete. {plan.summary}"
-        
-        logger.debug(f"Grooming agent created plan for session {state.session_id}")
-        return {"specialist_plan": plan}
-
-
-class StandupAgent:
-    """Specialist agent for standup summaries."""
-    
-    def __init__(self, llm: BaseChatModel):
-        self.llm = llm
-        self.jira_tools = get_jira_tools()
-    
-    async def process(self, state: AgentState) -> Dict[str, Any]:
-        """Generate standup summary."""
-        state.increment_step()
-        state.current_agent = "standup_agent"
-        
-        if self.jira_tools:
-            # Use LangChain Jira tools for standup data
-            jira_search_tool = next((tool for tool in self.jira_tools if "search" in tool.name.lower()), None)
-            
-            if jira_search_tool:
-                try:
-                    yesterday_result = await jira_search_tool.arun("assignee = currentUser() AND updated >= -1d ORDER BY updated DESC")
-                    today_result = await jira_search_tool.arun("assignee = currentUser() AND status = 'In Progress' ORDER BY priority DESC")
-                    blocked_result = await jira_search_tool.arun("assignee = currentUser() AND status = 'Blocked' ORDER BY created DESC")
-                    
-                    summary = {
-                        "yesterday": [f"Jira updates: {yesterday_result[:100]}..."],
-                        "today": [f"In progress: {today_result[:100]}..."],
-                        "blocked": [f"Blocked items: {blocked_result[:100]}..."],
-                        "message": "Standup summary from LangChain Jira tools"
-                    }
-                except Exception as e:
-                    logger.error(f"Jira standup search failed: {e}")
-                    summary = {
-                        "yesterday": ["Error accessing Jira data"],
-                        "today": ["Unable to fetch current work"],
-                        "blocked": ["Unable to check blocked items"],
-                        "message": f"Standup error: {str(e)}"
-                    }
-            else:
-                summary = {
-                    "yesterday": ["No Jira search tool available"],
-                    "today": ["Configure Jira for real data"],
-                    "blocked": ["No blocked items check"],
-                    "message": "Jira tools not available"
-                }
-        else:
-            # Mock standup summary when Jira not configured
-            summary = {
-                "yesterday": ["Completed MOCK-123", "Reviewed PRs"],
-                "today": ["Working on MOCK-456", "Team meeting at 2pm"],
-                "blocked": ["Waiting for API access"],
-                "message": "Mock standup summary (Jira not configured)"
+    async def call_model(state: AgentState) -> Dict[str, Any]:
+        """Call the model with system prompt and tools."""
+        # Check stop condition first to prevent runaway loops
+        if stop_condition(state):
+            logger.warning(f"Stop condition met for {agent_name}, ending execution")
+            return {
+                "messages": [AIMessage(content="I've reached the maximum number of iterations or encountered too many errors. Let me provide what I can help with so far.")],
+                "final_response": "I've reached the maximum number of iterations or encountered too many errors. Please try rephrasing your request or contact support if this continues."
             }
         
-        state.final_response = f"Standup Summary:\n- Yesterday: {', '.join(summary['yesterday'])}\n- Today: {', '.join(summary['today'])}\n- Blocked: {', '.join(summary['blocked'])}"
+        # Check subgraph iteration budget
+        if exceeded_budget(state, agent_name):
+            logger.warning(f"Subgraph {agent_name} exceeded iteration budget, ending execution")
+            return {
+                "messages": [AIMessage(content="I've reached the maximum number of tool interactions for this task. Let me provide what I can help with so far.")],
+                "final_response": "I've reached the maximum number of tool interactions for this task. Please try rephrasing your request or contact support if this continues."
+            }
         
-        logger.debug(f"Standup agent generated summary for session {state.session_id}")
-        return {"standup_summary": summary}
+        # Get the latest message (MessagesState handles history automatically)
+        if not state.messages:
+            return {
+                "messages": [AIMessage(content="No messages to process")],
+                "final_response": "No messages to process"
+            }
+        
+        latest_message = state.messages[-1]
+        
+        # Create messages for the model including conversation history
+        messages = [sys_msg] + state.messages
+        
+        try:
+            response = await retry_coroutine(model_with_tools.ainvoke(messages))
+            
+            # Return the response - MessagesState will handle appending automatically
+            return {"messages": [response]}
+                
+        except Exception as e:
+            logger.error(f"Error in {agent_name} model call: {e}")
+            return {
+                "messages": [AIMessage(content=f"Sorry, I encountered an error processing your request.")],
+                "final_response": f"Sorry, I encountered an error processing your request."
+            }
+    
+    def should_continue(state: AgentState) -> str:
+        """Decide whether to call tools or end."""
+        # Check stop condition first
+        if stop_condition(state):
+            logger.warning(f"Stop condition met in {agent_name}, ending subgraph")
+            return "end"
+        
+        # Check subgraph iteration budget
+        if exceeded_budget(state, agent_name):
+            logger.warning(f"Subgraph {agent_name} exceeded iteration budget, ending subgraph")
+            return "end"
+        
+        # Check if the last message has tool calls - if so, call tools
+        if (state.messages and 
+            hasattr(state.messages[-1], 'tool_calls') and 
+            state.messages[-1].tool_calls):
+            return "tools"
+        
+        # Check for sentinel token to end subgraph
+        if (state.messages and 
+            hasattr(state.messages[-1], 'content')):
+            content = (getattr(state.messages[-1], "content", "") or "").strip()
+            if "<|END|>" in content:
+                logger.debug(f"Agent {agent_name} used <|END|> sentinel token")
+                return "end"
+        
+        # No tool calls and no sentinel token - end subgraph
+        return "end"
+    
+    # Create ToolNode instance once for reuse
+    tool_node = ToolNode(tools) if tools else None
+    
+    # Bind tools and create system message once for reuse
+    model_with_tools = llm.bind_tools(tools) if tools else llm
+    sys_msg = SystemMessage(content=system_prompt)
+    
+    async def call_tools(state: AgentState) -> Dict[str, Any]:
+        """Call tools and return results."""
+        if tool_node:
+            out = await retry_coroutine(tool_node.ainvoke({"messages": state.messages}))
+            # Increment turn counter only after tools run
+            turns = dict(state.agent_turns)
+            turns[agent_name] = turns.get(agent_name, 0) + 1
+            out["agent_turns"] = turns
+            return out
+        return {"messages": []}
+    
+    # Create finalizer node for consistent final_response handling
+    finalizer = create_finalizer_node(agent_name)
+    
+    # Create the subgraph
+    subgraph = StateGraph(AgentState)
+    
+    # Add nodes (tags/metadata passed at runtime via outer config)
+    subgraph.add_node("model", call_model)
+    if tools:
+        subgraph.add_node("tools", call_tools)
+    subgraph.add_node("finalizer", finalizer)
+    
+    # Set entry point
+    subgraph.set_entry_point("model")
+    
+    # Add edges
+    if tools:
+        subgraph.add_conditional_edges(
+            "model",
+            should_continue,
+            {
+                "tools": "tools",
+                "end": "finalizer"
+            }
+        )
+        subgraph.add_edge("tools", "model")
+    else:
+        subgraph.add_edge("model", "finalizer")
+    
+    # Always end with finalizer to ensure consistent final_response
+    subgraph.add_edge("finalizer", END)
+    
+    return subgraph.compile()
 
 
-class ProjectReviewAgent:
-    """Specialist agent for project reviews."""
+def create_memory_agent_subgraph(llm: BaseChatModel) -> StateGraph:
+    """Create memory agent subgraph for managing user and project memories."""
+    from app.services.tools.registry import tool_registry
+    tools = tool_registry.get_agent_tools("memory_agent") + [report_error]
     
-    def __init__(self, llm: BaseChatModel):
-        self.llm = llm
+    system_prompt = """You are a memory agent that helps users store and recall information.
+
+Your capabilities:
+- Store information using memory_save tool (key, value, owner_key)
+- Search for information using memory_search tool (query, owner_key, limit)
+- Retrieve specific information using memory_get tool (key, owner_key)
+
+When users want to store information:
+- Parse the key-value pairs from natural language
+- Use clear, descriptive keys in snake_case format
+- Store with the user's owner_key
+
+When users want to recall information:
+- Try exact key lookup first for patterns like "what is my X"
+- Fall back to similarity search for broader queries
+- Return relevant results in a helpful format
+
+Be conversational and helpful. If the request is unclear, ask for clarification.
+
+When you are finished, append <|END|> to your final message.
+
+If you encounter any errors or exceptions during processing, use the report_error tool to report the issue and suggest alternative approaches."""
+
+    return create_agent_subgraph("memory_agent", llm, tools, system_prompt)
+
+
+def create_retrieval_agent_subgraph(llm: BaseChatModel) -> StateGraph:
+    """Create retrieval agent subgraph for document retrieval from Confluence, Google Drive, and Jira."""
+    from app.services.tools.registry import tool_registry
+    tools = tool_registry.get_agent_tools("retrieval_agent") + [report_error]
     
-    async def process(self, state: AgentState) -> Dict[str, Any]:
-        """Generate project review analysis."""
-        state.increment_step()
-        state.current_agent = "project_review_agent"
-        
-        # Mock project review
-        review = {
-            "milestones": {"completed": 3, "remaining": 2},
-            "risks": ["API dependency", "Resource allocation"],
-            "throughput": {"velocity": "8 points/sprint", "trend": "stable"},
-            "next_steps": ["Complete feature X", "Plan release Y"],
-            "message": "Project review analysis complete"
-        }
-        
-        state.final_response = f"Project Review:\n- Milestones: {review['milestones']['completed']}/{review['milestones']['completed'] + review['milestones']['remaining']} complete\n- Key risks: {', '.join(review['risks'])}\n- Velocity: {review['throughput']['velocity']}"
-        
-        logger.debug(f"Project review agent generated analysis for session {state.session_id}")
-        return {"project_review": review}
+    system_prompt = """You are a retrieval agent that helps users find and access documents and information.
+
+Your capabilities:
+- Search Confluence pages and documents
+- Search Google Drive files and folders  
+- Search Jira issues and projects
+- Access memory for stored user preferences and project details
+
+When users request information:
+- Use the appropriate search tools based on the request
+- Search multiple sources when relevant
+- Provide clear, organized results
+- Include relevant links and context
+
+Be helpful and thorough in your searches. If you can't find what they're looking for, suggest alternative search terms or sources.
+
+When you are finished, append <|END|> to your final message."""
+
+    return create_agent_subgraph("retrieval_agent", llm, tools, system_prompt)
+
+
+def create_research_agent_subgraph(llm: BaseChatModel) -> StateGraph:
+    """Create research agent subgraph for external web research."""
+    # Research agent currently has no tools, just uses LLM
+    # Exclude report_error to maintain single-shot behavior
+    tools = []
+    
+    system_prompt = """You are a research agent that helps users with external web research and information gathering.
+
+Your capabilities:
+- Analyze research requests and provide structured responses
+- Suggest research strategies and sources
+- Provide summaries and insights based on available information
+
+Note: External web search tools are not currently enabled. You can provide guidance on research approaches and help structure research questions, but cannot perform live web searches.
+
+Be helpful in suggesting research methodologies and alternative approaches when direct web access isn't available.
+
+When you are finished, append <|END|> to your final message."""
+
+    return create_agent_subgraph("research_agent", llm, tools, system_prompt)
+
+
+def create_react_agent_subgraph(llm: BaseChatModel) -> StateGraph:
+    """Create ReAct agent subgraph for general tasks and write operations."""
+    from app.services.tools.registry import tool_registry
+    tools = tool_registry.get_agent_tools("react_agent") + [report_error]
+    
+    system_prompt = """You are a ReAct agent that handles general tasks, writing operations, and content creation.
+
+Your capabilities:
+- Access all available tools (Jira, Confluence, Google Drive, LinearB, Memory)
+- Perform read operations (search, get, list information)
+- Create and modify content (with appropriate approvals for write operations)
+- Draft, edit, summarize, and plan content
+- Code assistance and general problem solving
+- Answer questions about system capabilities and identity
+
+When handling requests:
+- Use appropriate tools based on the request context
+- For read operations, execute tools directly to get information
+- For write operations, explain what you would do and ask for approval if needed
+- Be thorough and helpful in your responses
+- Combine information from multiple sources when relevant
+
+Special handling for meta questions:
+- For capability questions ("what can you do"): Explain the available agents and their functions
+- For identity questions ("who are you"): Describe yourself as an AI project assistant with routing and specialist capabilities
+- Always be conversational and helpful
+
+You have access to the full suite of tools, so use them effectively to help the user accomplish their goals.
+
+When you are finished, append <|END|> to your final message.
+
+If you encounter any errors or exceptions during processing, use the report_error tool to report the issue and suggest alternative approaches."""
+
+    return create_agent_subgraph("react_agent", llm, tools, system_prompt)
+
+
+def create_grooming_agent_subgraph(llm: BaseChatModel) -> StateGraph:
+    """Create grooming agent subgraph for backlog grooming and prioritization."""
+    from app.services.tools.registry import tool_registry
+    tools = tool_registry.get_agent_tools("grooming_agent") + [report_error]
+    
+    system_prompt = """You are a grooming agent that helps with backlog grooming and prioritization.
+
+Your capabilities:
+- Search and analyze Jira backlogs and issues
+- Assess priority and urgency of backlog items
+- Identify missing acceptance criteria or details
+- Suggest improvements to issue descriptions and estimates
+- Recommend sprint planning priorities
+
+When analyzing backlogs:
+- Search for issues in various states (To Do, In Progress, etc.)
+- Look for patterns in priority and complexity
+- Identify blockers or dependencies
+- Suggest concrete actions for improvement
+- Focus on actionable recommendations
+
+Provide structured analysis with clear next steps for the team.
+
+When you are finished, append <|END|> to your final message."""
+
+    return create_agent_subgraph("grooming_agent", llm, tools, system_prompt)
+
+
+def create_standup_agent_subgraph(llm: BaseChatModel) -> StateGraph:
+    """Create standup agent subgraph for daily standup summaries."""
+    from app.services.tools.registry import tool_registry
+    tools = tool_registry.get_agent_tools("standup_agent") + [report_error]
+    
+    system_prompt = """You are a standup agent that helps generate daily standup summaries and status updates.
+
+Your capabilities:
+- Search Jira for recent work updates and current assignments
+- Identify work completed yesterday
+- List current work in progress
+- Find blocked or impediment items
+- Generate structured standup summaries
+
+When generating standups:
+- Search for issues updated in the last day for "yesterday" items
+- Look for issues currently in progress for "today" items  
+- Identify any blocked or impediment issues
+- Format results in a clear, concise standup format
+- Include relevant issue keys and brief descriptions
+
+Provide a structured summary that's ready for team standup meetings.
+
+When you are finished, append <|END|> to your final message."""
+
+    return create_agent_subgraph("standup_agent", llm, tools, system_prompt)
+
+
+def create_project_review_agent_subgraph(llm: BaseChatModel) -> StateGraph:
+    """Create project review agent subgraph for project analysis and risk assessment."""
+    from app.services.tools.registry import tool_registry
+    tools = tool_registry.get_agent_tools("project_review_agent") + [report_error]
+    
+    system_prompt = """You are a project review agent that helps with project analysis and risk assessment.
+
+Your capabilities:
+- Analyze project progress using Jira data
+- Assess milestone completion and timeline risks
+- Review team velocity and throughput metrics
+- Identify potential blockers and dependencies
+- Generate comprehensive project status reports
+
+When conducting project reviews:
+- Search for project milestones and epic progress
+- Analyze sprint velocity and completion rates
+- Identify overdue or at-risk items
+- Look for patterns in team performance
+- Assess resource allocation and capacity
+- Provide actionable recommendations
+
+Generate structured reports with clear insights and next steps for project stakeholders.
+
+When you are finished, append <|END|> to your final message."""
+
+    return create_agent_subgraph("project_review_agent", llm, tools, system_prompt)

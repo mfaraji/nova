@@ -198,7 +198,7 @@ async def list_runs(
         # Convert messages to run format
         runs = []
         for msg in messages:
-            if msg.role == "ai":  # Only AI messages represent completed runs
+            if msg.role == "agent":  # Only agent messages represent completed runs
                 runs.append({
                     "run_id": str(msg.id),
                     "thread_id": thread_id,
@@ -233,7 +233,7 @@ async def get_thread_messages(
         for msg in messages:
             langgraph_messages.append({
                 "id": str(msg.id),
-                "type": "human" if msg.role == "human" else "ai",
+                "type": "user" if msg.role == "user" else "agent",
                 "content": msg.content,
                 "created_at": msg.created_at.isoformat(),
                 "metadata": msg.metadata

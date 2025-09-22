@@ -1,12 +1,14 @@
 """LangGraph state definitions and data structures."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
-from langchain_core.messages import BaseMessage
-from pydantic import BaseModel
+from langgraph.graph import MessagesState
 
+# Iteration control constants
+MAX_TURNS = 6
+MAX_MESSAGES = 2 * MAX_TURNS
 
 @dataclass
 class Action:
@@ -30,15 +32,12 @@ class Plan:
     requires_approval: bool = True
 
 
-class AgentState(BaseModel):
+class AgentState(MessagesState):
     """State passed between agents in the LangGraph workflow."""
     
     # Core identifiers
     session_id: UUID
     user_id: Optional[str] = None
-    
-    # Message history
-    messages: List[BaseMessage] = []
     
     # Current processing
     current_intent: Optional[str] = None
@@ -46,6 +45,7 @@ class AgentState(BaseModel):
     
     # Agent outputs
     supervisor_decision: Optional[str] = None
+    supervisor_fallback_response: Optional[str] = None
     memory_result: Optional[Dict[str, Any]] = None
     retrieval_result: Optional[Dict[str, Any]] = None
     research_result: Optional[Dict[str, Any]] = None
@@ -55,6 +55,7 @@ class AgentState(BaseModel):
     step_count: int = 0
     token_count: int = 0
     cost_usd: float = 0.0
+    agent_turns: Dict[str, int] = field(default_factory=dict)  # Track turns per agent
     
     # Final output
     final_response: Optional[str] = None
@@ -64,10 +65,6 @@ class AgentState(BaseModel):
     errors: List[str] = []
     
     model_config = {"arbitrary_types_allowed": True}
-    
-    def add_message(self, message: BaseMessage) -> None:
-        """Add a message to the conversation history."""
-        self.messages.append(message)
         
     def increment_step(self) -> None:
         """Increment the step counter."""
@@ -92,3 +89,27 @@ class AgentState(BaseModel):
             self.token_count >= max_tokens or
             (cost_cap > 0 and self.cost_usd >= cost_cap)
         )
+
+
+def stop_condition(state: AgentState) -> bool:
+    """Check if the workflow should stop to prevent runaway loops.
+    
+    Args:
+        state: Current agent state
+        
+    Returns:
+        True if workflow should stop, False otherwise
+    """
+    # Stop if we have a final response
+    if hasattr(state, 'final_response') and state.final_response:
+        return True
+    
+    # Stop if we've exceeded message limits (prevents infinite loops)
+    if len(state.messages) > MAX_MESSAGES:
+        return True
+    
+    # Stop if we've had too many consecutive errors
+    if hasattr(state, 'errors') and len(state.errors) >= 3:
+        return True
+        
+    return False

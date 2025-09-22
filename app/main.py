@@ -15,6 +15,7 @@ from app.logging import get_logger, request_id_var, setup_logging
 from app.routes import messages_router, sessions_router, threads_router, scheduler_router, monitoring_router, assistants_router
 from app.services.scheduler import scheduler_service
 from app.services.langsmith_service import langsmith_service
+from app.services.graph import shutdown_checkpointer
 
 # Setup logging
 setup_logging(level="INFO" if settings.app_env == "prod" else "DEBUG")
@@ -59,6 +60,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.info("Scheduler service stopped")
     except Exception as e:
         logger.error(f"Error stopping scheduler: {e}")
+    
+    # Shutdown checkpointer to close PostgreSQL connection
+    try:
+        await shutdown_checkpointer()
+        logger.info("Checkpointer shutdown completed")
+    except Exception as e:
+        logger.error(f"Error shutting down checkpointer: {e}")
     
     logger.info("Shutting down Personal EM Agent")
 

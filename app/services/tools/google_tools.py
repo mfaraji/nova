@@ -26,7 +26,7 @@ def get_google_tools() -> List[BaseTool]:
         )
         
         @tool
-        def google_drive_search(query: str, limit: int = 10) -> str:
+        def google_drive_search(query: str, limit: int = 10) -> dict:
             """Search Google Drive documents for content.
             Args:
                 query: Search query string
@@ -52,38 +52,49 @@ def get_google_tools() -> List[BaseTool]:
                         if len(filtered_docs) >= limit:
                             break
                 
-                if filtered_docs:
-                    result = f"Found {len(filtered_docs)} Google Drive documents:\n"
-                    for doc in filtered_docs:
-                        result += f"- **{doc['title']}** ({doc['type']})\n  {doc['content'][:200]}...\n  {doc['url']}\n\n"
-                    return result
-                else:
-                    return f"No Google Drive documents found for query: {query}"
+                return {
+                    "ok": True,
+                    "action": "search",
+                    "query": query,
+                    "count": len(filtered_docs),
+                    "documents": filtered_docs
+                }
                     
             except Exception as e:
                 logger.error(f"Google Drive search failed: {e}")
-                return f"Error searching Google Drive: {str(e)}"
+                return {"ok": False, "error": str(e), "action": "search"}
         
         @tool
-        def google_drive_get_document(document_id: str) -> str:
+        def google_drive_get_document(document_id: str) -> dict:
             """Get content of a specific Google Drive document by ID."""
             try:
                 documents = drive_loader.load_by_id([document_id])
                 
                 if not documents:
-                    return f"Google Drive document not found: {document_id}"
+                    return {
+                        "ok": False,
+                        "action": "get_document",
+                        "document_id": document_id,
+                        "error": "Document not found"
+                    }
                 
                 doc = documents[0]
-                return f"""**{doc.metadata.get('title', 'Unknown')}**
-
-{doc.page_content}
-
-Source: {doc.metadata.get('source', 'Unknown')}
-Type: {doc.metadata.get('type', 'unknown')}"""
+                return {
+                    "ok": True,
+                    "action": "get_document",
+                    "document_id": document_id,
+                    "document": {
+                        "title": doc.metadata.get('title', 'Unknown'),
+                        "content": doc.page_content,
+                        "source": doc.metadata.get('source', 'Unknown'),
+                        "type": doc.metadata.get('type', 'unknown'),
+                        "id": doc.metadata.get('id', document_id)
+                    }
+                }
                 
             except Exception as e:
                 logger.error(f"Google Drive document retrieval failed: {e}")
-                return f"Error retrieving Google Drive document: {str(e)}"
+                return {"ok": False, "error": str(e), "action": "get_document"}
         
         tools = [google_drive_search, google_drive_get_document]
         
@@ -99,26 +110,42 @@ def get_mock_google_tools() -> List[BaseTool]:
     """Get mock Google Drive tools for testing when Google is not configured."""
     
     @tool
-    def mock_google_drive_search(query: str, limit: int = 10) -> str:
+    def mock_google_drive_search(query: str, limit: int = 10) -> dict:
         """Mock Google Drive search tool."""
-        return f"""Found 2 mock Google Drive documents for "{query}":
-
-- **Mock Project Plan** (Google Docs)
-  This is mock content about {query}. It contains project timelines, milestones, and resource allocation details for the upcoming quarter.
-  https://docs.google.com/document/d/mock123
-
-- **Mock Technical Design** (Google Docs)
-  Mock technical design document related to {query}. Includes system architecture, database schema, and API specifications.
-  https://docs.google.com/document/d/mock456
-
-Configure Google Drive for real results."""
+        return {
+            "ok": True,
+            "action": "search",
+            "query": query,
+            "count": 2,
+            "documents": [
+                {
+                    "title": "Mock Project Plan",
+                    "url": "https://docs.google.com/document/d/mock123",
+                    "content": f"This is mock content about {query}. It contains project timelines, milestones, and resource allocation details for the upcoming quarter.",
+                    "type": "Google Docs",
+                    "id": "mock123"
+                },
+                {
+                    "title": "Mock Technical Design",
+                    "url": "https://docs.google.com/document/d/mock456",
+                    "content": f"Mock technical design document related to {query}. Includes system architecture, database schema, and API specifications.",
+                    "type": "Google Docs",
+                    "id": "mock456"
+                }
+            ],
+            "note": "Configure Google Drive for real results"
+        }
     
     @tool
-    def mock_google_drive_get_document(document_id: str) -> str:
+    def mock_google_drive_get_document(document_id: str) -> dict:
         """Mock Google Drive document retrieval tool."""
-        return f"""**Mock Google Document {document_id}**
-
-This is mock content for Google Drive document {document_id}. In a real implementation, this would contain the actual document content from Google Drive.
+        return {
+            "ok": True,
+            "action": "get_document",
+            "document_id": document_id,
+            "document": {
+                "title": f"Mock Google Document {document_id}",
+                "content": f"""This is mock content for Google Drive document {document_id}. In a real implementation, this would contain the actual document content from Google Drive.
 
 ## Executive Summary:
 Mock summary content that provides an overview of the document's purpose and key findings.
@@ -131,9 +158,31 @@ Mock summary content that provides an overview of the document's purpose and key
 ## Conclusion:
 Mock conclusion summarizing the key points and proposed actions.
 
-Configure Google Drive for real document content.
-
-Source: https://docs.google.com/document/d/{document_id}
-Type: document"""
+Configure Google Drive for real document content.""",
+                "source": f"https://docs.google.com/document/d/{document_id}",
+                "type": "document",
+                "id": document_id
+            }
+        }
     
     return [mock_google_drive_search, mock_google_drive_get_document]
+
+
+def get_google_entries():
+    """Get Google Drive tool entries for the registry."""
+    from .metadata import ToolMetadata
+    
+    return [
+        (lambda: get_google_tools()[0], ToolMetadata(
+            capabilities=["retrieval", "general"],
+            vendor="google",
+            rate_limit_per_minute=60,
+            timeout_seconds=30
+        )),
+        (lambda: get_google_tools()[1], ToolMetadata(
+            capabilities=["retrieval", "general"],
+            vendor="google",
+            rate_limit_per_minute=60,
+            timeout_seconds=30
+        )),
+    ]

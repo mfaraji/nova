@@ -43,7 +43,7 @@ class MockLLMService:
         ai_message = MessageOut(
             id=ai_message_id,
             session_id=session_id,
-            role=MessageRole.AI,
+            role=MessageRole.AGENT,
             content=response_content,
             tool_name=None,
             seq_no=0,  # This will be set properly when saving to DB
@@ -95,7 +95,7 @@ class MockLLMService:
         final_message = MessageOut(
             id=message_id,
             session_id=session_id,
-            role=MessageRole.AI,
+            role=MessageRole.AGENT,
             content=content,
             tool_name=None,
             seq_no=0,  # Will be set properly when saving to DB

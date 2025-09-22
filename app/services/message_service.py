@@ -77,7 +77,7 @@ class MessageService:
         next_seq_no = await self.message_repo.get_next_seq_no(session_id)
         
         # Create human message
-        human_message = await self.message_repo.create_human_message(
+        user_message = await self.message_repo.create_user_message(
             session_id=session_id,
             content=message_data.content,
             seq_no=next_seq_no,
@@ -93,10 +93,10 @@ class MessageService:
         )
         
         # Create AI message from graph result
-        ai_message = await self.message_repo.create_ai_message(
+        agent_message = await self.message_repo.create_agent_message(
             message_id=uuid.uuid4(),
             session_id=session_id,
-            content=graph_result.final_response or "No response generated",
+            content=graph_result.final_response or graph_result.supervisor_fallback_response or "🤔 I processed your request, but I'm not sure what to say about it!",
             seq_no=next_seq_no + 1,
             meta_data={
                 "agent": graph_result.current_agent,
@@ -115,23 +115,23 @@ class MessageService:
         await self.db.commit()
         
         # Create response
-        ai_message_out = MessageOut(
-            id=ai_message.id,
-            session_id=ai_message.session_id,
-            role=ai_message.role,
-            content=ai_message.content,
-            tool_name=ai_message.tool_name,
-            seq_no=ai_message.seq_no,
-            metadata=ai_message.meta_data,
-            created_at=ai_message.created_at
+        agent_message_out = MessageOut(
+            id=agent_message.id,
+            session_id=agent_message.session_id,
+            role=agent_message.role,
+            content=agent_message.content,
+            tool_name=agent_message.tool_name,
+            seq_no=agent_message.seq_no,
+            metadata=agent_message.meta_data,
+            created_at=agent_message.created_at
         )
         
         # Cache result if idempotency key provided
         if idempotency_key:
-            idempotency_cache.set(idempotency_key, ai_message_out.model_dump())
+            idempotency_cache.set(idempotency_key, agent_message_out.model_dump())
         
         logger.debug(f"Processed message for session {session_id}")
-        return ai_message_out
+        return agent_message_out
     
     async def _store_job_message(self, message_data: MessageIn) -> None:
         """Store a job result message without triggering AI response."""
@@ -197,7 +197,7 @@ class MessageService:
                 next_seq_no = await message_repo.get_next_seq_no(session_id)
                 
                 # Create human message
-                human_message = await message_repo.create_human_message(
+                user_message = await message_repo.create_user_message(
                     session_id=session_id,
                     content=message,
                     seq_no=next_seq_no,
@@ -220,11 +220,11 @@ class MessageService:
                 )
                 
                 # Create AI message from graph result
-                ai_message_id = uuid.uuid4()
-                ai_content = graph_result.final_response or "No response generated"
+                agent_message_id = uuid.uuid4()
+                ai_content = graph_result.final_response or graph_result.supervisor_fallback_response or "🤔 I processed your request, but I'm not sure what to say about it!"
                 
-                ai_message = await message_repo.create_ai_message(
-                    message_id=ai_message_id,
+                agent_message = await message_repo.create_agent_message(
+                    message_id=agent_message_id,
                     session_id=session_id,
                     content=ai_content,
                     seq_no=next_seq_no + 1,
@@ -254,9 +254,9 @@ class MessageService:
                         data={
                             "event": "data",
                             "data": {
-                                "type": "ai",
+                                "type": "agent",
                                 "content": token,
-                                "id": str(ai_message_id),
+                                "id": str(agent_message_id),
                                 "metadata": {
                                     "agent": graph_result.current_agent,
                                     "intent": graph_result.current_intent,
@@ -265,7 +265,7 @@ class MessageService:
                             }
                         },
                         session_id=session_id,
-                        message_id=ai_message_id
+                        message_id=agent_message_id
                     ))
                     
                     # Small delay to simulate realistic streaming
@@ -277,11 +277,11 @@ class MessageService:
                     event="end",
                     data={
                         "event": "end",
-                        "message_id": str(ai_message_id),
+                        "message_id": str(agent_message_id),
                         "total_tokens": len(words)
                     },
                     session_id=session_id,
-                    message_id=ai_message_id
+                    message_id=agent_message_id
                 ))
                 
                 # Close the stream

@@ -11,8 +11,8 @@ from pydantic import BaseModel, Field
 class MessageRole(str, Enum):
     """Message role enumeration."""
     
-    HUMAN = "human"
-    AI = "ai"
+    USER = "user"
+    AGENT = "agent"
     TOOL = "tool"
     SYSTEM = "system"
 
@@ -30,7 +30,7 @@ class MessageOut(BaseModel):
     
     id: UUID = Field(description="Unique message identifier")
     session_id: UUID = Field(description="Session ID this message belongs to")
-    role: MessageRole = Field(description="Message role (human, ai, tool, system)")
+    role: MessageRole = Field(description="Message role (user, agent, tool, system)")
     content: str = Field(description="Message content")
     tool_name: Optional[str] = Field(None, description="Tool name if this is a tool message")
     seq_no: int = Field(description="Sequence number within the session")

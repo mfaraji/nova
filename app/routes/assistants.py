@@ -112,7 +112,7 @@ async def chat_stream(
                     final_event = StreamEvent(
                         event="data",
                         data={
-                            "type": "ai",
+                            "type": "agent",
                             "content": response.content,
                             "id": str(response.id),
                             "metadata": response.metadata

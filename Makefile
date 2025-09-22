@@ -1,4 +1,4 @@
-.PHONY: help install dev run test lint format clean docker-build docker-up docker-down docker-logs docker-shell
+.PHONY: help install dev build run test lint format clean logs
 
 help: ## Show this help message
 	@echo "Available commands:"
@@ -11,6 +11,10 @@ install: ## Install dependencies using uv (in Docker)
 dev: ## Install development dependencies (in Docker)
 	@echo "Installing development dependencies in Docker..."
 	@docker-compose run --rm app sh -c "UV_NO_CONFIG=1 uv pip install -e '.[dev]'"
+
+build: ## Build Docker containers
+	@echo "Building Docker containers..."
+	@docker-compose build
 
 run: ## Run the application in Docker
 	@echo "Starting FastAPI application in Docker..."
@@ -34,20 +38,6 @@ clean: ## Clean up generated files (in Docker)
 	@echo "Cleaning up in Docker..."
 	@docker-compose run --rm app sh -c "find . -type f -name '*.pyc' -delete && find . -type d -name '__pycache__' -delete && find . -type d -name '*.egg-info' -exec rm -rf {} + && rm -rf .pytest_cache .mypy_cache .coverage htmlcov/"
 
-docker-build: ## Build Docker image
-	@echo "Building Docker image..."
-	@docker-compose build
-
-docker-up: ## Start services with Docker Compose
-	@echo "Starting services..."
-	@docker-compose up -d
-
-docker-down: ## Stop services
-	@echo "Stopping services..."
-	@docker-compose down
-
-docker-logs: ## View logs
+logs: ## View Docker Compose logs
 	@docker-compose logs -f
 
-docker-shell: ## Get shell in container
-	@docker-compose exec app /bin/bash
