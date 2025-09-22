@@ -11,7 +11,6 @@ from app.repositories import MessageRepository, SessionRepository
 from app.schemas import MessageIn, MessageOut, MessageRole
 from app.services.graph import create_agent_graph, process_with_graph
 from app.services.llm_service import llm_service
-from app.services.mock_llm import mock_llm_service
 from app.utils.idempotency import idempotency_cache
 from app.logging import get_logger
 

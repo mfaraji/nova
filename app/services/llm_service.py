@@ -11,42 +11,11 @@ from app.logging import get_logger
 logger = get_logger(__name__)
 
 # Type definitions
-ModelProvider = Literal["MOCK", "OPENAI", "VERTEX", "BEDROCK"]
+ModelProvider = Literal["OPENAI", "VERTEX", "BEDROCK"]
 AgentType = Literal[
     "supervisor", "memory_agent", "retrieval_agent", "research_agent", 
     "react_agent", "grooming_agent", "standup_agent", "project_review_agent"
 ]
-
-
-class MockChatModel(BaseChatModel):
-    """Mock chat model for development and testing."""
-    
-    @property
-    def _llm_type(self) -> str:
-        return "mock"
-    
-    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        """Generate a mock response."""
-        from langchain_core.outputs import ChatGeneration, ChatResult
-        from langchain_core.messages import AIMessage
-        
-        # Simple mock response
-        content = "This is a mock AI response for testing purposes."
-        message = AIMessage(content=content)
-        generation = ChatGeneration(message=message)
-        return ChatResult(generations=[generation])
-    
-    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
-        """Generate a mock response asynchronously."""
-        from langchain_core.outputs import ChatGeneration, ChatResult
-        from langchain_core.messages import AIMessage
-        
-        # Simple mock response
-        content = "This is a mock AI response for testing purposes."
-        message = AIMessage(content=content)
-        generation = ChatGeneration(message=message)
-        return ChatResult(generations=[generation])
-
 
 class LLMService:
     """Service for managing LLM instances and interactions."""
@@ -54,24 +23,53 @@ class LLMService:
     def __init__(self):
         self._llm_cache: Dict[str, BaseChatModel] = {}
     
+    def _normalize_provider(self, provider: str) -> str:
+        """Normalize provider name to uppercase for consistent caching and comparison."""
+        return provider.upper() if provider else ""
+    
+    def _get_agent_setting(self, agent_type: str, setting_name: str, default_value: str = None) -> str:
+        """Get agent-specific setting with fallback to global default."""
+        agent_setting = getattr(settings, f"{agent_type}_{setting_name}", None)
+        if agent_setting is None:
+            global_setting = getattr(settings, f"model_{setting_name}", None)
+            return global_setting if global_setting is not None else default_value
+        return agent_setting
+    
+    def _validate_provider_model(self, provider: str, model: str) -> tuple[str, str]:
+        """Validate and normalize provider and model values."""
+        if not provider:
+            raise ValueError("Provider cannot be empty")
+        if not model:
+            raise ValueError("Model cannot be empty")
+        
+        provider = self._normalize_provider(provider)
+        
+        # Validate provider is supported
+        if provider not in ["OPENAI", "VERTEX", "BEDROCK"]:
+            raise ValueError(f"Unsupported provider: {provider}. Must be one of: OPENAI, VERTEX, BEDROCK")
+        
+        return provider, model
+    
     def get_llm(self, agent_type: Optional[AgentType] = None) -> BaseChatModel:
         """Get the configured LLM instance for a specific agent type."""
         if agent_type:
             return self.get_agent_llm(agent_type)
         
-        # Fallback to default LLM
-        cache_key = f"default_{settings.model_provider}_{settings.model_name}"
+        # Fallback to default LLM with validation
+        provider, model = self._validate_provider_model(settings.model_provider, settings.model_name)
+        cache_key = f"default_{provider}_{model}"
         if cache_key not in self._llm_cache:
-            self._llm_cache[cache_key] = self._create_llm(
-                settings.model_provider, 
-                settings.model_name
-            )
+            self._llm_cache[cache_key] = self._create_llm(provider, model)
         return self._llm_cache[cache_key]
     
     def get_agent_llm(self, agent_type: AgentType) -> BaseChatModel:
         """Get the configured LLM instance for a specific agent."""
-        provider = getattr(settings, f"{agent_type}_provider")
-        model = getattr(settings, f"{agent_type}_model")
+        # Get agent-specific settings with fallback to global defaults
+        provider = self._get_agent_setting(agent_type, "provider", settings.model_provider)
+        model = self._get_agent_setting(agent_type, "model", settings.model_name)
+        
+        # Validate and normalize provider and model
+        provider, model = self._validate_provider_model(provider, model)
         
         cache_key = f"{agent_type}_{provider}_{model}"
         if cache_key not in self._llm_cache:
@@ -83,15 +81,7 @@ class LLMService:
     def _create_llm(self, provider: ModelProvider, model_name: str) -> BaseChatModel:
         """Create LLM instance based on provider and model configuration."""
         
-        if provider == "MOCK":
-            logger.info(f"Using mock LLM for {model_name}")
-            return MockChatModel()
-        
-        elif provider == "OPENAI":
-            if not settings.openai_enabled:
-                logger.warning("OpenAI not properly configured, falling back to mock")
-                return MockChatModel()
-            
+        if provider == "OPENAI":
             try:
                 from langchain_openai import ChatOpenAI
                 llm = ChatOpenAI(
@@ -103,13 +93,12 @@ class LLMService:
                 logger.info(f"Initialized OpenAI LLM: {model_name}")
                 return llm
             except ImportError:
-                logger.error("langchain-openai not available, falling back to mock")
-                return MockChatModel()
+                logger.error("langchain-openai not available")
+                raise RuntimeError("OpenAI provider not available - install langchain-openai")
         
         elif provider == "VERTEX":
             if not settings.vertex_enabled:
-                logger.warning("Vertex AI not properly configured, falling back to mock")
-                return MockChatModel()
+                raise RuntimeError("Vertex AI not properly configured - check GCP settings")
             
             try:
                 from langchain_google_vertexai import ChatVertexAI
@@ -123,13 +112,12 @@ class LLMService:
                 logger.info(f"Initialized Vertex AI LLM: {model_name}")
                 return llm
             except ImportError:
-                logger.error("langchain-google-vertexai not available, falling back to mock")
-                return MockChatModel()
+                logger.error("langchain-google-vertexai not available")
+                raise RuntimeError("Vertex AI provider not available - install langchain-google-vertexai")
         
         elif provider == "BEDROCK":
             if not settings.bedrock_enabled:
-                logger.warning("Bedrock not properly configured, falling back to mock")
-                return MockChatModel()
+                raise RuntimeError("Bedrock not properly configured - check AWS settings")
             
             try:
                 from langchain_aws import ChatBedrock
@@ -145,13 +133,10 @@ class LLMService:
                 logger.info(f"Initialized Bedrock LLM: {model_name}")
                 return llm
             except ImportError:
-                logger.error("langchain-aws not available, falling back to mock")
-                return MockChatModel()
+                logger.error("langchain-aws not available")
+                raise RuntimeError("Bedrock provider not available - install langchain-aws")
         
-        else:
-            logger.warning(f"Unknown model provider: {provider}, falling back to mock")
-            return MockChatModel()
-    
+
     async def estimate_tokens(self, messages: list[BaseMessage]) -> int:
         """Estimate token count for messages."""
         # Simple estimation: ~4 characters per token
@@ -164,6 +149,9 @@ class LLMService:
             provider = settings.model_provider
         if model_name is None:
             model_name = settings.model_name
+        
+        # Normalize provider casing for consistent comparison
+        provider = self._normalize_provider(provider)
             
         if provider == "OPENAI":
             # OpenAI pricing (rough estimates)
@@ -194,7 +182,7 @@ class LLMService:
                 output_cost = output_tokens * 0.0024 / 1000  # $2.40 per 1M tokens
             return input_cost + output_cost
         
-        # Mock or unknown providers
+        # Unknown providers
         return 0.0
 
 
