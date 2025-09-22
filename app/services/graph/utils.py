@@ -77,7 +77,8 @@ def create_finalizer_node(agent_name: str):
     def finalizer_node(state: AgentState) -> Dict[str, Any]:
         """Format the agent's last AIMessage into final_response."""
         # Find the last AIMessage (not ToolMessage/SystemMessage)
-        msgs = [m for m in reversed(state.messages) if isinstance(m, AIMessage)]
+        messages = state.get("messages", [])
+        msgs = [m for m in reversed(messages) if isinstance(m, AIMessage)]
         content = msgs[0].content if msgs else "Task completed"
         
         # Strip sentinel tokens
@@ -102,4 +103,5 @@ def exceeded_budget(state: AgentState, agent_name: str) -> bool:
     
     Returns True if budget exceeded, False otherwise.
     """
-    return state.agent_turns.get(agent_name, 0) >= MAX_SUBGRAPH_TURNS
+    agent_turns = state.get("agent_turns", {})
+    return agent_turns.get(agent_name, 0) >= MAX_SUBGRAPH_TURNS

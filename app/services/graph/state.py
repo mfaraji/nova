@@ -101,15 +101,18 @@ def stop_condition(state: AgentState) -> bool:
         True if workflow should stop, False otherwise
     """
     # Stop if we have a final response
-    if hasattr(state, 'final_response') and state.final_response:
+    final_response = state.get('final_response')
+    if final_response:
         return True
     
     # Stop if we've exceeded message limits (prevents infinite loops)
-    if len(state.messages) > MAX_MESSAGES:
+    messages = state.get('messages', [])
+    if len(messages) > MAX_MESSAGES:
         return True
     
     # Stop if we've had too many consecutive errors
-    if hasattr(state, 'errors') and len(state.errors) >= 3:
+    errors = state.get('errors', [])
+    if len(errors) >= 3:
         return True
         
     return False

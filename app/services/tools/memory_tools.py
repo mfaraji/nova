@@ -69,7 +69,7 @@ async def _get_embedding_with_retry(text: str, max_retries: int = 2, timeout_sec
 
 class MemorySaveInput(BaseModel):
     """Input for memory save tool."""
-    key: str = Field(..., regex=r"^[a-z0-9_]{1,64}$", description="snake_case key")
+    key: str = Field(..., pattern=r"^[a-z0-9_]{1,64}$", description="snake_case key")
     value: str = Field(..., max_length=2000, description="The value to store")
     owner_scope: Literal["user", "project", "team"] = "user"
     owner_key: str = Field(default="anonymous", description="Owner identifier")
@@ -77,7 +77,7 @@ class MemorySaveInput(BaseModel):
 
 class MemoryGetInput(BaseModel):
     """Input for memory get tool."""
-    key: str = Field(..., regex=r"^[a-z0-9_]{1,64}$", description="snake_case key")
+    key: str = Field(..., pattern=r"^[a-z0-9_]{1,64}$", description="snake_case key")
     owner_scope: Literal["user", "project", "team"] = "user"
     owner_key: str = Field(default="anonymous", description="Owner identifier")
 
@@ -92,7 +92,7 @@ class MemorySearchInput(BaseModel):
 
 class MemoryForgetInput(BaseModel):
     """Input for memory forget tool."""
-    key: str = Field(..., regex=r"^[a-z0-9_]{1,64}$", description="snake_case key")
+    key: str = Field(..., pattern=r"^[a-z0-9_]{1,64}$", description="snake_case key")
     owner_scope: Literal["user", "project", "team"] = "user"
     owner_key: str = Field(default="anonymous", description="Owner identifier")
 

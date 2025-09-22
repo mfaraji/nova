@@ -205,13 +205,15 @@ async def create_agent_graph(
             return "END"
             
         # Check if supervisor is requesting clarification
-        if state.current_intent == "clarification_needed":
+        current_intent = state.get("current_intent")
+        if current_intent == "clarification_needed":
             logger.debug("Supervisor requested clarification, ending workflow")
             return "END"
         
         # Get the next agent from the supervisor's decision
-        if hasattr(state, 'supervisor_decision') and state.supervisor_decision:
-            next_agent = state.supervisor_decision
+        supervisor_decision = state.get("supervisor_decision")
+        if supervisor_decision:
+            next_agent = supervisor_decision
             
             # Handle special supervisor decisions
             if next_agent == "clarification":
@@ -320,7 +322,7 @@ async def process_with_graph(
             return {
                 "session_id": session_id,
                 "user_id": user_id,
-                "messages": initial_state.messages,
+                "messages": initial_state.get("messages", []) if isinstance(initial_state, dict) else getattr(initial_state, 'messages', []),
                 "errors": [f"Unexpected graph result type: {type(result)}"],
                 "final_response": "Sorry, I encountered an error processing your request."
             }
@@ -330,7 +332,7 @@ async def process_with_graph(
         return {
             "session_id": session_id,
             "user_id": user_id,
-            "messages": initial_state.messages,
+            "messages": initial_state.get("messages", []) if isinstance(initial_state, dict) else getattr(initial_state, 'messages', []),
             "errors": [f"Graph processing failed: {e}"],
             "final_response": "Sorry, I encountered an error processing your request."
         }

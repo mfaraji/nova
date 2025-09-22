@@ -25,7 +25,13 @@ class MessageService:
         self.db = db_session
         self.message_repo = MessageRepository(db_session)
         self.session_repo = SessionRepository(db_session)
-        self.graph = create_agent_graph()
+        self._graph = None
+    
+    async def _get_graph(self):
+        """Get the compiled graph, creating it if necessary."""
+        if self._graph is None:
+            self._graph = await create_agent_graph()
+        return self._graph
     
     async def list_messages(self, session_id: UUID, limit: int = 50) -> List[MessageOut]:
         """Get ordered message history for a session."""
@@ -85,8 +91,9 @@ class MessageService:
         )
         
         # Process with LangGraph multi-agent system
+        graph = await self._get_graph()
         graph_result = await process_with_graph(
-            graph=self.graph,
+            graph=graph,
             session_id=session_id,
             user_message=message_data.content,
             user_id=None  # TODO: Add user management
@@ -96,15 +103,15 @@ class MessageService:
         agent_message = await self.message_repo.create_agent_message(
             message_id=uuid.uuid4(),
             session_id=session_id,
-            content=graph_result.final_response or graph_result.supervisor_fallback_response or "🤔 I processed your request, but I'm not sure what to say about it!",
+            content=graph_result.get("final_response") or graph_result.get("supervisor_fallback_response") or "🤔 I processed your request, but I'm not sure what to say about it!",
             seq_no=next_seq_no + 1,
             meta_data={
-                "agent": graph_result.current_agent,
-                "intent": graph_result.current_intent,
-                "step_count": graph_result.step_count,
-                "token_count": graph_result.token_count,
-                "cost_usd": graph_result.cost_usd,
-                "errors": graph_result.errors
+                "agent": graph_result.get("current_agent"),
+                "intent": graph_result.get("current_intent"),
+                "step_count": graph_result.get("step_count"),
+                "token_count": graph_result.get("token_count"),
+                "cost_usd": graph_result.get("cost_usd"),
+                "errors": graph_result.get("errors")
             }
         )
         
@@ -212,8 +219,9 @@ class MessageService:
                 ))
                 
                 # Process with LangGraph multi-agent system
+                graph = await self._get_graph()
                 graph_result = await process_with_graph(
-                    graph=self.graph,
+                    graph=graph,
                     session_id=session_id,
                     user_message=message,
                     user_id=None
@@ -221,7 +229,7 @@ class MessageService:
                 
                 # Create AI message from graph result
                 agent_message_id = uuid.uuid4()
-                ai_content = graph_result.final_response or graph_result.supervisor_fallback_response or "🤔 I processed your request, but I'm not sure what to say about it!"
+                ai_content = graph_result.get("final_response") or graph_result.get("supervisor_fallback_response") or "🤔 I processed your request, but I'm not sure what to say about it!"
                 
                 agent_message = await message_repo.create_agent_message(
                     message_id=agent_message_id,
@@ -229,12 +237,12 @@ class MessageService:
                     content=ai_content,
                     seq_no=next_seq_no + 1,
                     meta_data={
-                        "agent": graph_result.current_agent,
-                        "intent": graph_result.current_intent,
-                        "step_count": graph_result.step_count,
-                        "token_count": graph_result.token_count,
-                        "cost_usd": graph_result.cost_usd,
-                        "errors": graph_result.errors,
+                        "agent": graph_result.get("current_agent"),
+                        "intent": graph_result.get("current_intent"),
+                        "step_count": graph_result.get("step_count"),
+                        "token_count": graph_result.get("token_count"),
+                        "cost_usd": graph_result.get("cost_usd"),
+                        "errors": graph_result.get("errors"),
                         "streaming": True
                     }
                 )
@@ -258,8 +266,8 @@ class MessageService:
                                 "content": token,
                                 "id": str(agent_message_id),
                                 "metadata": {
-                                    "agent": graph_result.current_agent,
-                                    "intent": graph_result.current_intent,
+                                    "agent": graph_result.get("current_agent"),
+                                    "intent": graph_result.get("current_intent"),
                                     "is_partial": i < len(words) - 1
                                 }
                             }

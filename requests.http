@@ -129,11 +129,11 @@ GET http://localhost:8080/sessions/{{session_id}}
 ### Send a message (replace session_id with actual ID)
 POST http://localhost:8080/messages
 Content-Type: application/json
-Idempotency-Key: test-message-001
+Idempotency-Key: test12-message-001
 
 {
   "session_id": "8764e26a-dcfa-40bb-94ca-385514be1675",
-  "content": "Pull jira ticket DE-4817",
+  "content": "Pull jira ticket DE-4734",
   "metadata": {
     "test": "message_send"
   }

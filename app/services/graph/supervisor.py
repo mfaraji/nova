@@ -112,7 +112,9 @@ async def supervisor_node(
         ONLY adds messages for clarification - otherwise completely silent to let specialist agents craft first response
     """
     
-    if not state.messages:
+    # Handle state as dictionary (LangGraph passes state as dict)
+    messages = state.get("messages", [])
+    if not messages:
         logger.error("No messages to process")
         return {
             "current_intent": "error",
@@ -120,12 +122,12 @@ async def supervisor_node(
         }
     
     # MessagesState automatically handles message history - get the latest message
-    latest_message = state.messages[-1]
+    latest_message = messages[-1]
     
     # Ensure we have a human message to process
     if not isinstance(latest_message, HumanMessage):
         # Find the most recent human message
-        human_messages = [msg for msg in reversed(state.messages) if isinstance(msg, HumanMessage)]
+        human_messages = [msg for msg in reversed(messages) if isinstance(msg, HumanMessage)]
         if not human_messages:
             logger.error("No human messages found")
             return {

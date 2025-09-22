@@ -22,7 +22,7 @@ def _jira_client() -> JiraAPIWrapper:
     if not getattr(settings, "jira_enabled", False):
         raise RuntimeError("Jira not configured/enabled")
     return JiraAPIWrapper(
-        jira_url=settings.jira_base_url,
+        jira_instance_url=settings.jira_base_url,
         jira_username=settings.jira_email,
         jira_api_token=settings.jira_token,
         jira_cloud=True,
@@ -68,7 +68,7 @@ def _norm_issue(issue) -> Dict[str, Any]:
 
 async def _get_transition_id(client: JiraAPIWrapper, issue_key: str, name_or_id: str) -> Optional[str]:
     """Accepts transition name or id; always returns a valid id if available."""
-    transitions = await asyncio.to_thread(client.jira_client.transitions, issue_key)
+    transitions = await asyncio.to_thread(client.jira.transitions, issue_key)
     for t in transitions:
         if t["id"] == name_or_id or t["name"].lower() == name_or_id.lower():
             return t["id"]
@@ -117,87 +117,118 @@ class ListTransitionsArgs(BaseModel):
 # -----------------------------
 
 @tool("jira_search", args_schema=SearchJQLArgs)
-async def jira_search(args: SearchJQLArgs) -> Dict[str, Any]:
+async def jira_search(*args, **kwargs) -> Dict[str, Any]:
     """Search Jira issues using JQL. Returns normalized issues."""
     try:
+        # Handle both direct args and keyword args
+        if args and isinstance(args[0], SearchJQLArgs):
+            search_args = args[0]
+        else:
+            # Convert kwargs to SearchJQLArgs
+            search_args = SearchJQLArgs(**kwargs)
+        
         client = _jira_client()
         async def _run():
             issues = await asyncio.to_thread(
-                client.jira_client.search_issues,
-                args.jql,
-                maxResults=args.max_results,
-                fields=args.fields,
+                client.jira.search_issues,
+                search_args.jql,
+                maxResults=search_args.max_results,
+                fields=search_args.fields,
             )
             return [ _norm_issue(i) for i in issues ]
         hits = await _retry(_run)
-        return {"ok": True, "jql": args.jql, "count": len(hits), "issues": hits}
+        return {"ok": True, "jql": search_args.jql, "count": len(hits), "issues": hits}
     except Exception as e:
         logger.error(f"jira_search error: {e}")
-        return {"ok": False, "error": str(e), "jql": args.jql, "issues": []}
+        jql = search_args.jql if 'search_args' in locals() else kwargs.get('jql', 'unknown')
+        return {"ok": False, "error": str(e), "jql": jql, "issues": []}
 
 @tool("jira_get_issue", args_schema=GetIssueArgs)
-async def jira_get_issue(args: GetIssueArgs) -> Dict[str, Any]:
+async def jira_get_issue(*args, **kwargs) -> Dict[str, Any]:
     """Fetch a single issue by key."""
     try:
+        # Handle both direct args and keyword args
+        if args and isinstance(args[0], GetIssueArgs):
+            issue_args = args[0]
+        else:
+            # Convert kwargs to GetIssueArgs
+            issue_args = GetIssueArgs(**kwargs)
+        
         client = _jira_client()
         async def _run():
             issue = await asyncio.to_thread(
-                client.jira_client.issue,
-                args.key,
-                fields=args.fields,
+                client.jira.issue,
+                issue_args.key,
+                fields=issue_args.fields,
             )
             data = _norm_issue(issue)
-            if "description" in args.fields.split(","):
+            if "description" in issue_args.fields.split(","):
                 data["description"] = getattr(issue.fields, "description", None)
             return data
         data = await _retry(_run)
         return {"ok": True, "issue": data}
     except Exception as e:
         logger.error(f"jira_get_issue error: {e}")
-        return {"ok": False, "error": str(e), "key": args.key}
+        key = issue_args.key if 'issue_args' in locals() else kwargs.get('key', 'unknown')
+        return {"ok": False, "error": str(e), "key": key}
 
 @tool("jira_list_transitions", args_schema=ListTransitionsArgs)
-async def jira_list_transitions(args: ListTransitionsArgs) -> Dict[str, Any]:
+async def jira_list_transitions(*args, **kwargs) -> Dict[str, Any]:
     """List available transitions for an issue."""
     try:
+        # Handle both direct args and keyword args
+        if args and isinstance(args[0], ListTransitionsArgs):
+            trans_args = args[0]
+        else:
+            # Convert kwargs to ListTransitionsArgs
+            trans_args = ListTransitionsArgs(**kwargs)
+        
         client = _jira_client()
         async def _run():
-            trans = await asyncio.to_thread(client.jira_client.transitions, args.key)
+            trans = await asyncio.to_thread(client.jira.transitions, trans_args.key)
             return [{"id": t["id"], "name": t["name"]} for t in trans]
         tlist = await _retry(_run)
-        return {"ok": True, "key": args.key, "transitions": tlist}
+        return {"ok": True, "key": trans_args.key, "transitions": tlist}
     except Exception as e:
         logger.error(f"jira_list_transitions error: {e}")
-        return {"ok": False, "error": str(e), "key": args.key, "transitions": []}
+        key = trans_args.key if 'trans_args' in locals() else kwargs.get('key', 'unknown')
+        return {"ok": False, "error": str(e), "key": key, "transitions": []}
 
 # -----------------------------
 # Tools: WRITE (safe by default with dry_run)
 # -----------------------------
 
 @tool("jira_create_issue", args_schema=CreateIssueArgs)
-async def jira_create_issue(args: CreateIssueArgs) -> Dict[str, Any]:
+async def jira_create_issue(*args, **kwargs) -> Dict[str, Any]:
     """Create an issue. Requires dry_run=False after explicit user confirmation."""
     try:
-        if args.dry_run:
+        # Handle both direct args and keyword args
+        if args and isinstance(args[0], CreateIssueArgs):
+            create_args = args[0]
+        else:
+            # Convert kwargs to CreateIssueArgs
+            create_args = CreateIssueArgs(**kwargs)
+        
+        if create_args.dry_run:
             return {
                 "ok": False, "needs_confirmation": True, "action": "create_issue",
                 "preview": {
-                    "project_key": args.project_key,
-                    "summary": args.summary,
-                    "description": args.description,
-                    "issue_type": args.issue_type,
+                    "project_key": create_args.project_key,
+                    "summary": create_args.summary,
+                    "description": create_args.description,
+                    "issue_type": create_args.issue_type,
                 },
                 "message": "Confirm by setting dry_run=False."
             }
         client = _jira_client()
         payload = {
-            "project": {"key": args.project_key},
-            "summary": args.summary,
-            "description": args.description,
-            "issuetype": {"name": args.issue_type},
+            "project": {"key": create_args.project_key},
+            "summary": create_args.summary,
+            "description": create_args.description,
+            "issuetype": {"name": create_args.issue_type},
         }
         async def _run():
-            new = await asyncio.to_thread(client.jira_client.create_issue, fields=payload)
+            new = await asyncio.to_thread(client.jira.create_issue, fields=payload)
             return {"key": new.key, "url": _issue_url(new.key)}
         res = await _retry(_run)
         return {"ok": True, "created": res}
@@ -206,7 +237,7 @@ async def jira_create_issue(args: CreateIssueArgs) -> Dict[str, Any]:
         return {"ok": False, "error": str(e)}
 
 @tool("jira_update_issue", args_schema=UpdateIssueArgs)
-async def jira_update_issue(args: UpdateIssueArgs) -> Dict[str, Any]:
+async def jira_update_issue(*args, **kwargs) -> Dict[str, Any]:
     """Update issue fields. Requires dry_run=False after preview."""
     try:
         if args.dry_run:
@@ -217,7 +248,7 @@ async def jira_update_issue(args: UpdateIssueArgs) -> Dict[str, Any]:
             }
         client = _jira_client()
         async def _run():
-            issue = await asyncio.to_thread(client.jira_client.issue, args.key)
+            issue = await asyncio.to_thread(client.jira.issue, args.key)
             await asyncio.to_thread(issue.update, fields=args.fields)
             return True
         await _retry(_run)
@@ -227,7 +258,7 @@ async def jira_update_issue(args: UpdateIssueArgs) -> Dict[str, Any]:
         return {"ok": False, "error": str(e), "key": args.key}
 
 @tool("jira_transition_issue", args_schema=TransitionIssueArgs)
-async def jira_transition_issue(args: TransitionIssueArgs) -> Dict[str, Any]:
+async def jira_transition_issue(*args, **kwargs) -> Dict[str, Any]:
     """Transition an issue by transition name or id. Requires dry_run=False."""
     try:
         client = _jira_client()
@@ -241,7 +272,7 @@ async def jira_transition_issue(args: TransitionIssueArgs) -> Dict[str, Any]:
                 "message": "Confirm by setting dry_run=False."
             }
         async def _run():
-            await asyncio.to_thread(client.jira_client.transition_issue, args.key, tid)
+            await asyncio.to_thread(client.jira.transition_issue, args.key, tid)
             return True
         await _retry(_run)
         return {"ok": True, "transitioned": {"key": args.key, "transition_id": tid}}
@@ -250,7 +281,7 @@ async def jira_transition_issue(args: TransitionIssueArgs) -> Dict[str, Any]:
         return {"ok": False, "error": str(e), "key": args.key}
 
 @tool("jira_comment_issue", args_schema=CommentIssueArgs)
-async def jira_comment_issue(args: CommentIssueArgs) -> Dict[str, Any]:
+async def jira_comment_issue(*args, **kwargs) -> Dict[str, Any]:
     """Add a comment to an issue. Requires dry_run=False."""
     try:
         if args.dry_run:
@@ -261,7 +292,7 @@ async def jira_comment_issue(args: CommentIssueArgs) -> Dict[str, Any]:
             }
         client = _jira_client()
         async def _run():
-            await asyncio.to_thread(client.jira_client.add_comment, args.key, args.comment)
+            await asyncio.to_thread(client.jira.add_comment, args.key, args.comment)
             return True
         await _retry(_run)
         return {"ok": True, "commented": {"key": args.key}}

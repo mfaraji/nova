@@ -158,8 +158,9 @@ class SchedulerService:
             await self._store_job_result(session_id, result, "grooming_sweep")
             
             # Check if there are actions that require approval
-            if result.actions_to_execute:
-                logger.info(f"Grooming sweep found {len(result.actions_to_execute)} actions requiring approval")
+            actions_to_execute = result.get("actions_to_execute", [])
+            if actions_to_execute:
+                logger.info(f"Grooming sweep found {len(actions_to_execute)} actions requiring approval")
                 # TODO: Implement approval notification system
             
             logger.info(f"Grooming sweep completed for session {session_id}")
@@ -191,19 +192,20 @@ class SchedulerService:
             message_service = MessageService(db)
             
             # Create AI message with job result
+            actions_to_execute = result.get("actions_to_execute", [])
             message_data = MessageIn(
                 session_id=session_id,
-                content=result.final_response or f"Job completed: {job_type}",
+                content=result.get("final_response") or f"Job completed: {job_type}",
                 metadata={
                     "job_type": job_type,
-                    "agent": result.current_agent,
-                    "intent": result.current_intent,
-                    "step_count": result.step_count,
-                    "token_count": result.token_count,
-                    "cost_usd": result.cost_usd,
-                    "errors": result.errors,
-                    "actions_count": len(result.actions_to_execute) if result.actions_to_execute else 0,
-                    "requires_approval": any(action.requires_approval for action in result.actions_to_execute) if result.actions_to_execute else False
+                    "agent": result.get("current_agent"),
+                    "intent": result.get("current_intent"),
+                    "step_count": result.get("step_count"),
+                    "token_count": result.get("token_count"),
+                    "cost_usd": result.get("cost_usd"),
+                    "errors": result.get("errors"),
+                    "actions_count": len(actions_to_execute),
+                    "requires_approval": any(action.get("requires_approval", False) for action in actions_to_execute)
                 }
             )
             

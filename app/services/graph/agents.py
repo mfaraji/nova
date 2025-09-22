@@ -13,7 +13,8 @@ from .utils import (
     retry_coroutine,
     report_error,
     create_finalizer_node,
-    exceeded_budget
+    exceeded_budget,
+    MAX_SUBGRAPH_TURNS
 )
 
 logger = get_logger(__name__)
@@ -46,19 +47,20 @@ def create_agent_subgraph(
             }
         
         # Get the latest message (MessagesState handles history automatically)
-        if not state.messages:
+        messages = state.get("messages", [])
+        if not messages:
             return {
                 "messages": [AIMessage(content="No messages to process")],
                 "final_response": "No messages to process"
             }
         
-        latest_message = state.messages[-1]
+        latest_message = messages[-1]
         
         # Create messages for the model including conversation history
-        messages = [sys_msg] + state.messages
+        model_messages = [sys_msg] + messages
         
         try:
-            response = await retry_coroutine(model_with_tools.ainvoke(messages))
+            response = await retry_coroutine(model_with_tools.ainvoke(model_messages))
             
             # Return the response - MessagesState will handle appending automatically
             return {"messages": [response]}
@@ -83,15 +85,16 @@ def create_agent_subgraph(
             return "end"
         
         # Check if the last message has tool calls - if so, call tools
-        if (state.messages and 
-            hasattr(state.messages[-1], 'tool_calls') and 
-            state.messages[-1].tool_calls):
+        messages = state.get("messages", [])
+        if (messages and 
+            hasattr(messages[-1], 'tool_calls') and 
+            messages[-1].tool_calls):
             return "tools"
         
         # Check for sentinel token to end subgraph
-        if (state.messages and 
-            hasattr(state.messages[-1], 'content')):
-            content = (getattr(state.messages[-1], "content", "") or "").strip()
+        if (messages and 
+            hasattr(messages[-1], 'content')):
+            content = (getattr(messages[-1], "content", "") or "").strip()
             if "<|END|>" in content:
                 logger.debug(f"Agent {agent_name} used <|END|> sentinel token")
                 return "end"
@@ -109,9 +112,11 @@ def create_agent_subgraph(
     async def call_tools(state: AgentState) -> Dict[str, Any]:
         """Call tools and return results."""
         if tool_node:
-            out = await retry_coroutine(tool_node.ainvoke({"messages": state.messages}))
+            messages = state.get("messages", [])
+            out = await retry_coroutine(tool_node.ainvoke({"messages": messages}))
             # Increment turn counter only after tools run
-            turns = dict(state.agent_turns)
+            agent_turns = state.get("agent_turns", {})
+            turns = dict(agent_turns)
             turns[agent_name] = turns.get(agent_name, 0) + 1
             out["agent_turns"] = turns
             return out
