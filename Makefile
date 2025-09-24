@@ -1,4 +1,4 @@
-.PHONY: help install dev build run test lint format clean logs
+.PHONY: help install dev build run test lint format clean logs shell
 
 help: ## Show this help message
 	@echo "Available commands:"
@@ -40,4 +40,8 @@ clean: ## Clean up generated files (in Docker)
 
 logs: ## View Docker Compose logs
 	@docker-compose logs -f
+
+shell: ## Open an interactive shell inside the Docker container
+	@echo "Opening shell in Docker container..."
+	@docker-compose run --rm app bash
 

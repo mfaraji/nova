@@ -33,8 +33,16 @@ async def retry_coroutine(coro, retries=2, backoff=0.5, timeout=30):
     """
     for i in range(retries + 1):
         try:
+            # Add soft timeout per operation to prevent hanging
             async with asyncio.timeout(timeout):
                 return await coro
+        except asyncio.TimeoutError as e:
+            if i >= retries:
+                logger.error(f"Operation timed out after {retries + 1} attempts (timeout: {timeout}s)")
+                raise
+            delay = (i + 1) * backoff
+            logger.warning(f"Timeout on attempt {i + 1}, retrying in {delay}s")
+            await asyncio.sleep(delay)
         except Exception as e:
             if i >= retries:
                 logger.error(f"Retry failed after {retries + 1} attempts: {e}")
@@ -78,14 +86,22 @@ def create_finalizer_node(agent_name: str):
         """Format the agent's last AIMessage into final_response."""
         # Find the last AIMessage (not ToolMessage/SystemMessage)
         messages = state.get("messages", [])
-        msgs = [m for m in reversed(messages) if isinstance(m, AIMessage)]
-        content = msgs[0].content if msgs else "Task completed"
+        if not messages:
+            return {"final_response": "Task completed"}
         
-        # Strip sentinel tokens
-        content = content.replace(" <|END|>", "").strip()
+        # Get the last message and safely extract content
+        last_msg = messages[-1]
+        final_response = getattr(last_msg, "content", "") or "Task completed"
         
-        # Ensure we have content
-        final_response = content or "Task completed"
+        # Strip sentinel tokens and clean up
+        final_response = (final_response
+                         .replace("<|END|>", "")
+                         .replace("DONE", "")
+                         .strip())
+        
+        # Ensure we have meaningful content
+        if not final_response:
+            final_response = "Task completed"
         
         # Log the finalization
         logger.debug(f"Finalizing {agent_name} response: {final_response[:100]}...")

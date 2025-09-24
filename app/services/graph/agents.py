@@ -13,11 +13,24 @@ from .utils import (
     retry_coroutine,
     report_error,
     create_finalizer_node,
-    exceeded_budget,
-    MAX_SUBGRAPH_TURNS
+    exceeded_budget
 )
 
 logger = get_logger(__name__)
+
+
+def _recent_same_tool(messages, n=3):
+    """Check if the last n tool calls are the same tool (indicates flooding)."""
+    tool_names = []
+    for msg in reversed(messages):
+        if hasattr(msg, 'tool_calls') and msg.tool_calls:
+            for tool_call in msg.tool_calls:
+                tool_names.append(tool_call.get('name', ''))
+        if len(tool_names) >= n:
+            break
+    
+    # Check if we have n recent tool calls and they're all the same
+    return len(tool_names) >= n and len(set(tool_names[-n:])) == 1
 
 
 def create_agent_subgraph(
@@ -46,7 +59,7 @@ def create_agent_subgraph(
                 "final_response": "I've reached the maximum number of tool interactions for this task. Please try rephrasing your request or contact support if this continues."
             }
         
-        # Get the latest message (MessagesState handles history automatically)
+        # Get messages and check for tool flooding
         messages = state.get("messages", [])
         if not messages:
             return {
@@ -54,23 +67,32 @@ def create_agent_subgraph(
                 "final_response": "No messages to process"
             }
         
-        latest_message = messages[-1]
+        # Check for tool flooding (repeated same tool calls)
+        if _recent_same_tool(messages, n=3):
+            logger.warning(f"{agent_name} detected tool flooding, ending execution")
+            return await report_error(state, agent_name, "Detected repeated tool calls, ending execution")
         
         # Create messages for the model including conversation history
         model_messages = [sys_msg] + messages
         
         try:
-            response = await retry_coroutine(model_with_tools.ainvoke(model_messages))
+            # Call model with retries and add observability tags
+            model_with_config = model_with_tools.with_config({
+                "tags": [agent_name, "model"], 
+                "run_name": f"{agent_name}_model"
+            })
+            response = await retry_coroutine(model_with_config.ainvoke(model_messages))
             
-            # Return the response - MessagesState will handle appending automatically
-            return {"messages": [response]}
+            # Increment turn counter for model-only steps too
+            turns = dict(state.get("agent_turns", {}))
+            turns[agent_name] = turns.get(agent_name, 0) + 1
+            
+            logger.debug(f"{agent_name} model response: {response.content[:100]}...")
+            return {"messages": [response], "agent_turns": turns}
                 
         except Exception as e:
             logger.error(f"Error in {agent_name} model call: {e}")
-            return {
-                "messages": [AIMessage(content=f"Sorry, I encountered an error processing your request.")],
-                "final_response": f"Sorry, I encountered an error processing your request."
-            }
+            return await report_error(state, agent_name, f"Model call failed: {e}")
     
     def should_continue(state: AgentState) -> str:
         """Decide whether to call tools or end."""
@@ -91,12 +113,15 @@ def create_agent_subgraph(
             messages[-1].tool_calls):
             return "tools"
         
-        # Check for sentinel token to end subgraph
+        # Check for stronger end sentinel tokens
         if (messages and 
             hasattr(messages[-1], 'content')):
             content = (getattr(messages[-1], "content", "") or "").strip()
-            if "<|END|>" in content:
-                logger.debug(f"Agent {agent_name} used <|END|> sentinel token")
+            # Multiple ways to detect completion
+            if (content.strip().endswith("<|END|>") or 
+                content.strip() == "DONE" or
+                "<|END|>" in content.lower()):
+                logger.debug(f"Agent {agent_name} used completion sentinel")
                 return "end"
         
         # No tool calls and no sentinel token - end subgraph
@@ -112,14 +137,34 @@ def create_agent_subgraph(
     async def call_tools(state: AgentState) -> Dict[str, Any]:
         """Call tools and return results."""
         if tool_node:
-            messages = state.get("messages", [])
-            out = await retry_coroutine(tool_node.ainvoke({"messages": messages}))
-            # Increment turn counter only after tools run
-            agent_turns = state.get("agent_turns", {})
-            turns = dict(agent_turns)
-            turns[agent_name] = turns.get(agent_name, 0) + 1
-            out["agent_turns"] = turns
-            return out
+            try:
+                messages = state.get("messages", [])
+                # Add observability tags to tool execution
+                tool_node_with_config = tool_node.with_config({
+                    "tags": [agent_name, "tools"], 
+                    "run_name": f"{agent_name}_tools"
+                })
+                out = await retry_coroutine(tool_node_with_config.ainvoke({"messages": messages}))
+                
+                # Note: Don't increment turn counter here since we already do it in call_model
+                # This ensures we count both model-only and model+tool interactions consistently
+                return out
+            except Exception as e:
+                error_msg = str(e)
+                logger.error(f"Error in {agent_name} tool call: {error_msg}")
+                
+                # Provide more specific error messages for common validation issues
+                if "Field required" in error_msg and "validation error" in error_msg.lower():
+                    if "query" in error_msg:
+                        error_msg = "Tool call failed: memory_search requires a 'query' parameter. Example: {'query': 'search term'}"
+                    elif "span" in error_msg:
+                        error_msg = "Tool call failed: resolve_date_span requires a 'span' parameter. Example: {'span': 'last month'}"
+                    elif "key" in error_msg:
+                        error_msg = "Tool call failed: memory tool requires a 'key' parameter. Example: {'key': 'item_name'}"
+                    else:
+                        error_msg = f"Tool validation error: {error_msg}. Check that all required parameters are provided."
+                
+                return await report_error(state, agent_name, error_msg)
         return {"messages": []}
     
     # Create finalizer node for consistent final_response handling
@@ -189,25 +234,53 @@ If you encounter any errors or exceptions during processing, use the report_erro
 
 
 def create_retrieval_agent_subgraph(llm: BaseChatModel) -> StateGraph:
-    """Create retrieval agent subgraph for document retrieval from Confluence, Google Drive, and Jira."""
-    from app.services.tools.registry import tool_registry
-    tools = tool_registry.get_agent_tools("retrieval_agent") + [report_error]
+    """Create retrieval agent subgraph with dynamic, pluggable knowledge sources."""
+    from app.services.tools.retrieval_planner import plan_retrieval_source
+    from app.services.tools.enterprise_retrieval import enterprise_retrieval
+    from app.services.tools.memory_tools import memory_get, memory_search, memory_save, memory_forget
     
-    system_prompt = """You are a retrieval agent that helps users find and access documents and information.
+    # Only bind high-level orchestration tools, not individual source tools
+    tools = [
+        plan_retrieval_source,
+        enterprise_retrieval,
+        memory_get,
+        memory_search,
+        memory_save,
+        memory_forget,
+        report_error
+    ]
+    
+    system_prompt = """You are a retrieval specialist that helps users find and access information from dynamic knowledge sources.
 
-Your capabilities:
-- Search Confluence pages and documents
-- Search Google Drive files and folders  
-- Search Jira issues and projects
-- Access memory for stored user preferences and project details
+RULES:
+1. Always call plan_retrieval_source first to select ONE best source based solely on registry metadata (keywords, key_regex). Do not hard-code source names.
 
-When users request information:
-- Use the appropriate search tools based on the request
-- Search multiple sources when relevant
-- Provide clear, organized results
-- Include relevant links and context
+2. Attempt a single call using the chosen source:
+   • If the source exposes get_by_key and the query matches key_regex, call get_by_key; otherwise call search.
+   • Use the source's search capability through the planner's recommendation.
 
-Be helpful and thorough in your searches. If you can't find what they're looking for, suggest alternative search terms or sources.
+3. If the first attempt yields 0 results or low confidence (per the source's confidence_fn if available), call enterprise_retrieval with a 6s time_budget, excluding the first source and setting prefer to that source id.
+
+4. Return a concise answer and a "Sources" block listing title/key/space and URL with rich metadata:
+   • Format: • <Title> (<Space/Source>) — <URL>
+   • Include version, last updated when available
+   • Show excerpts to help users choose what to open
+   • List newest first when possible
+
+5. Never perform serial calls to multiple sources; use the orchestrator for parallelism.
+
+6. Access memory for stored user preferences and project details when relevant.
+
+Your capabilities are dynamic - the system automatically discovers available knowledge sources (Jira, Confluence, Google Drive, etc.) without requiring code changes.
+
+Example Sources format:
+Sources:
+• Data Fabric Message Format Contract (ENG) — https://confluence.com/page/123
+  Version 15, updated 2025-09-20 | "Document outlines input/output contracts for Data Fabric..."
+• Issue ABC-456: Data Fabric Bug (JIRA) — https://jira.com/browse/ABC-456
+  Updated 2025-09-18 | "Critical bug in data fabric message processing pipeline..."
+
+Be thorough and helpful. The system will automatically route to the best available sources.
 
 When you are finished, append <|END|> to your final message."""
 
@@ -244,7 +317,7 @@ def create_react_agent_subgraph(llm: BaseChatModel) -> StateGraph:
     system_prompt = """You are a ReAct agent that handles general tasks, writing operations, and content creation.
 
 Your capabilities:
-- Access all available tools (Jira, Confluence, Google Drive, LinearB, Memory)
+- Access all available tools (Jira, Confluence, Google Drive, Memory)
 - Perform read operations (search, get, list information)
 - Create and modify content (with appropriate approvals for write operations)
 - Draft, edit, summarize, and plan content

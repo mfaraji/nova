@@ -59,9 +59,6 @@ async def get_detailed_health(
             "google": {
                 "enabled": settings.google_enabled
             },
-            "linearb": {
-                "enabled": settings.linearb_enabled
-            },
             "scheduler": {
                 "enabled": settings.scheduler_enabled
             }

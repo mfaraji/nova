@@ -17,7 +17,7 @@ Currently, the API runs locally without authentication. For production deploymen
 - **Sessions/Threads**: Chat conversations with persistent message history
 - **Messages**: Individual chat messages with role-based typing (human, ai, system, tool)
 - **Agents**: Specialized AI agents for different tasks (memory, retrieval, research, react, specialists)
-- **Tools**: LangChain Community integrations (Jira, Confluence, Google Drive, LinearB)
+- **Tools**: LangChain Community integrations (Jira, Confluence, Google Drive)
 - **Runs**: Message processing executions through the LangGraph system
 - **Streaming**: Real-time Server-Sent Events for live responses
 
@@ -234,9 +234,6 @@ Messages are automatically routed based on content analysis:
 - `google_drive_search`: Search documents
 - `google_drive_get_document`: Get document content
 
-### LinearB Tools
-- `linearb_team_metrics`: Get team performance metrics
-- `linearb_person_metrics`: Get individual metrics
 
 ---
 

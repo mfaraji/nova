@@ -1,38 +1,29 @@
-"""LangGraph workflow definition."""
-
+# app/services/graph/graph.py
+from __future__ import annotations
 import os
-from functools import partial
+from typing import Dict, Any, List, Optional
 from uuid import UUID
-from typing import Any, List, Optional, Callable
 
-from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage
 from langgraph.graph import StateGraph, END
+from langgraph.prebuilt import ToolNode
+from langchain_core.messages import BaseMessage, HumanMessage
 import psycopg
 from psycopg.rows import dict_row
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from app.config import settings
 from app.logging import get_logger
+from app.services.tools.registry import tool_registry
 from app.services.llm_service import llm_service
-from .agents import (
-    create_memory_agent_subgraph,
-    create_retrieval_agent_subgraph,
-    create_research_agent_subgraph,
-    create_react_agent_subgraph,
-    create_grooming_agent_subgraph,
-    create_standup_agent_subgraph,
-    create_project_review_agent_subgraph,
-)
-from .state import AgentState, stop_condition
-from .supervisor import supervisor_node
+from .state import AgentState
+from .supervisor import supervisor_node  # ReAct supervisor that emits tool call or final answer
 
 logger = get_logger(__name__)
 
 # Global checkpointer instance
 _postgres_saver: Optional[AsyncPostgresSaver] = None
 
-async def setup_checkpointer() -> AsyncPostgresSaver:
+async def setup_checkpointer() -> Optional[AsyncPostgresSaver]:
     """Setup PostgreSQL checkpointer for conversation persistence."""
     global _postgres_saver
     
@@ -64,7 +55,6 @@ async def setup_checkpointer() -> AsyncPostgresSaver:
         logger.error(f"Failed to setup checkpointer: {e}")
         return None
 
-
 async def get_checkpointer() -> Optional[AsyncPostgresSaver]:
     """Get the checkpointer instance, setting it up if needed."""
     global _postgres_saver
@@ -74,226 +64,106 @@ async def get_checkpointer() -> Optional[AsyncPostgresSaver]:
     
     return _postgres_saver
 
-
 async def shutdown_checkpointer() -> None:
-    """Shutdown the checkpointer and close the async PostgreSQL connection.
-    
-    This should be called during application shutdown to prevent lingering connections.
-    """
+    """Shutdown the checkpointer and close the async PostgreSQL connection."""
     global _postgres_saver
     
     if _postgres_saver is not None:
         try:
-            # Get the connection from the saver and close it
             if hasattr(_postgres_saver, 'conn') and _postgres_saver.conn:
                 await _postgres_saver.conn.close()
                 logger.info("PostgreSQL checkpointer connection closed")
-            
             _postgres_saver = None
-            
         except Exception as e:
             logger.error(f"Error closing checkpointer connection: {e}")
-    else:
-        logger.debug("No checkpointer to shutdown")
 
-def _build_enabled_agents_list() -> List[str]:
-    """Build list of enabled agent names based on settings."""
-    enabled_agents = []
-    
-    # Always available agents
-    enabled_agents.extend(["memory_agent", "react_agent"])
-    
-    # Conditional agents based on settings
-    if settings.jira_enabled or settings.confluence_enabled or settings.google_enabled:
-        enabled_agents.append("retrieval_agent")
-    
-    if settings.research_enabled:
-        enabled_agents.append("research_agent")
-    
-    if settings.jira_enabled:
-        enabled_agents.extend([
-            "grooming_agent",
-            "standup_agent", 
-            "project_review_agent"
-        ])
-    
-    return enabled_agents
+def _should_call_tools(state: Dict[str, Any]) -> str:
+    """Decide whether to execute a tool or end."""
+    msgs: List[BaseMessage] = state.get("messages", [])
+    if not msgs:
+        return "end"
+    last = msgs[-1]
+    if getattr(last, "tool_calls", None):
+        return "tools"
+    return "end"
 
-
-def _get_valid_agents() -> List[str]:
-    """Get list of valid agents for routing validation.
-    
-    This mirrors _build_enabled_agents_list() to ensure consistency
-    between supervisor validation and router logic.
-    """
-    return _build_enabled_agents_list()
-
-
-async def create_agent_graph(
-    llm: BaseChatModel = None,
-    llm_resolver: Optional[Callable[[str], BaseChatModel]] = None
-) -> Any:
-    """Create the LangGraph workflow for multi-agent processing with checkpointing.
+async def create_react_graph(llm=None):
+    """Create the ReAct LangGraph workflow with central brain + tools architecture.
     
     Args:
-        llm: Optional base LLM (deprecated, use llm_resolver instead)
-        llm_resolver: Optional callable to resolve LLMs by agent name for testing
-        
-    Returns:
-        Compiled LangGraph (from workflow.compile()) ready for execution.
+        llm: Optional LLM instance (for backwards compatibility, ignored in ReAct architecture)
     """
-    
-    # Use injected resolver or fall back to llm_service
-    if llm_resolver is None:
-        llm_resolver = lambda agent: llm_service.get_agent_llm(agent)
-    
-    # Build supervisor dependencies at graph build time
-    supervisor_llm = llm_resolver("supervisor").bind(temperature=0)
-    supervisor_llm = supervisor_llm.with_config({"tags": ["supervisor"]})
-    enabled_agents = _build_enabled_agents_list()
-    
-    # Create supervisor node with dependency injection via partial
-    supervisor_with_deps = partial(
-        supervisor_node,
-        llm=supervisor_llm,
-        enabled_agents=enabled_agents
-    )
-    
-    # Create agent subgraphs with their specific LLMs using injected resolver
-    memory_subgraph = create_memory_agent_subgraph(llm_resolver("memory_agent"))
-    retrieval_subgraph = create_retrieval_agent_subgraph(llm_resolver("retrieval_agent"))
-    research_subgraph = create_research_agent_subgraph(llm_resolver("research_agent"))
-    react_subgraph = create_react_agent_subgraph(llm_resolver("react_agent"))
-    
-    # Specialist agent subgraphs
-    grooming_subgraph = create_grooming_agent_subgraph(llm_resolver("grooming_agent"))
-    standup_subgraph = create_standup_agent_subgraph(llm_resolver("standup_agent"))
-    project_review_subgraph = create_project_review_agent_subgraph(llm_resolver("project_review_agent"))
-    
-    # Create the main graph
-    workflow = StateGraph(AgentState)
-    
-    # Add supervisor node function with injected dependencies
-    workflow.add_node("supervisor", supervisor_with_deps)
-    
-    # Add agent subgraphs as nodes
-    workflow.add_node("memory_agent", memory_subgraph)
-    workflow.add_node("retrieval_agent", retrieval_subgraph)
-    workflow.add_node("react_agent", react_subgraph)
-    
-    # Add specialist nodes if enabled
-    if settings.jira_enabled:
-        workflow.add_node("grooming_agent", grooming_subgraph)
-        workflow.add_node("standup_agent", standup_subgraph)
-        workflow.add_node("project_review_agent", project_review_subgraph)
-    
-    if settings.research_enabled:
-        workflow.add_node("research_agent", research_subgraph)
-    
-    # Set entry point
-    workflow.set_entry_point("supervisor")
-    
-    # Add conditional edges from supervisor
-    def route_to_agent(state: AgentState) -> str:
-        """Route to the appropriate agent based on supervisor decision.
-        
-        Uses _get_valid_agents() to ensure consistency with supervisor validation.
-        """
-        # Check stop condition first to prevent runaway loops
-        if stop_condition(state):
-            logger.warning("Stop condition met in router, ending workflow")
-            return "END"
-            
-        # Check if supervisor is requesting clarification
-        current_intent = state.get("current_intent")
-        if current_intent == "clarification_needed":
-            logger.debug("Supervisor requested clarification, ending workflow")
-            return "END"
-        
-        # Get the next agent from the supervisor's decision
-        supervisor_decision = state.get("supervisor_decision")
-        if supervisor_decision:
-            next_agent = supervisor_decision
-            
-            # Handle special supervisor decisions
-            if next_agent == "clarification":
-                return "END"
-            
-            # Validate agent exists using shared helper (matches supervisor validation)
-            valid_agents = _get_valid_agents()
-            
-            if next_agent in valid_agents:
-                logger.debug(f"Routing to agent: {next_agent}")
-                return next_agent
-        
-        # Fallback to react_agent if no valid decision
-        logger.debug("No valid supervisor decision, defaulting to react_agent")
-        return "react_agent"
-    
-    # Add conditional routing from supervisor
-    workflow.add_conditional_edges(
+    # 1) Prepare LLM and toolbox
+    supervisor_llm = llm_service.get_agent_llm("supervisor")
+    tools = tool_registry.get_tools_for_capability("general")  # Use available method
+    tool_node = ToolNode(tools)
+
+    # 2) Build graph
+    g = StateGraph(AgentState)
+
+    async def _supervisor_adapter(state: AgentState) -> Dict[str, Any]:
+        """Adapter allows dependency injection without globals."""
+        return await supervisor_node(state, llm=supervisor_llm)
+
+    g.add_node("supervisor", _supervisor_adapter)
+    g.add_node("tools", tool_node)
+
+    g.set_entry_point("supervisor")
+
+    g.add_conditional_edges(
         "supervisor",
-        route_to_agent,
-        {
-            "memory_agent": "memory_agent",
-            "retrieval_agent": "retrieval_agent", 
-            "research_agent": "research_agent" if settings.research_enabled else "react_agent",
-            "grooming_agent": "grooming_agent" if settings.jira_enabled else "react_agent",
-            "standup_agent": "standup_agent" if settings.jira_enabled else "react_agent",
-            "project_review_agent": "project_review_agent" if settings.jira_enabled else "react_agent",
-            "react_agent": "react_agent",
-            "END": END,  # Allow direct end for clarifications
-        }
+        _should_call_tools,
+        {"tools": "tools", "end": END},
     )
-    
-    # All agents end the workflow
-    workflow.add_edge("memory_agent", END)
-    workflow.add_edge("retrieval_agent", END)
-    workflow.add_edge("react_agent", END)
-    
-    if settings.research_enabled:
-        workflow.add_edge("research_agent", END)
-    
-    if settings.jira_enabled:
-        workflow.add_edge("grooming_agent", END)
-        workflow.add_edge("standup_agent", END) 
-        workflow.add_edge("project_review_agent", END)
-    
+    g.add_edge("tools", "supervisor")
+
     # Get checkpointer for persistence
     checkpointer = await get_checkpointer()
     
-    # Compile the graph with checkpointer
+    # Compile the graph with checkpointer if available
     if checkpointer:
-        compiled_graph = workflow.compile(checkpointer=checkpointer)
-        logger.info("LangGraph workflow compiled successfully with PostgreSQL checkpointing")
+        compiled_graph = g.compile(checkpointer=checkpointer)
+        logger.info("ReAct LangGraph workflow compiled successfully with PostgreSQL checkpointing")
     else:
-        compiled_graph = workflow.compile()
-        logger.info("LangGraph workflow compiled successfully without checkpointing")
+        compiled_graph = g.compile()
+        logger.info("ReAct LangGraph workflow compiled successfully without checkpointing")
     
     return compiled_graph
 
-
-async def process_with_graph(
-    graph: Any,  # Compiled graph from create_agent_graph
-    session_id: UUID,
-    user_message: str,
-    user_id: str = None
-) -> dict:
-    """Process a user message through the agent graph with checkpointing.
+# Backwards compatibility - alias for existing code
+def create_agent_graph(llm=None, llm_resolver=None):
+    """Legacy function name that creates a ReAct graph synchronously.
     
-    Returns the final state as a dictionary (merge-safe).
-    Includes tags for better tracing and observability.
+    Args:
+        llm: Optional LLM instance (for backwards compatibility, ignored)
+        llm_resolver: Optional LLM resolver (for backwards compatibility, ignored)
     """
+    import asyncio
     
-    # Create initial state with agent_turns initialized
-    initial_state = AgentState(
-        session_id=session_id,
-        user_id=user_id,
+    # Handle case where we're already in an async context
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        # No running loop, create new one
+        return asyncio.run(create_react_graph(llm))
+    else:
+        # Running loop exists, create task
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor() as executor:
+            future = executor.submit(asyncio.run, create_react_graph(llm))
+            return future.result()
+
+# Helper functions for direct usage
+async def run_once(graph, session_id: UUID, user_message: str, user_id: str | None = None) -> AgentState:
+    """Run a single message through the ReAct graph."""
+    state = AgentState(
+        session_id=session_id, 
+        user_id=user_id, 
         messages=[HumanMessage(content=user_message)],
-        agent_turns={}  # Initialize agent_turns to avoid KeyError
+        agent_turns={}  # Initialize to avoid KeyError
     )
     
-    # Configuration for checkpointing with thread_id, tags, and metadata for tracing
+    # Configuration for checkpointing with thread_id
     config = {
         "configurable": {
             "thread_id": str(session_id),
@@ -308,58 +178,29 @@ async def process_with_graph(
     }
     
     try:
-        # Run the graph with checkpointing configuration
-        result = await graph.ainvoke(initial_state, config=config)
-        
-        # LangGraph returns the merged state as a dictionary
-        # Don't coerce back to AgentState - keep it merge-safe
-        if isinstance(result, dict):
-            logger.debug(f"Graph processing completed for session {session_id} with checkpointing")
-            return result
-        else:
-            # Unexpected result type - return error state
-            logger.error(f"Unexpected graph result type: {type(result)}")
-            return {
-                "session_id": session_id,
-                "user_id": user_id,
-                "messages": initial_state.get("messages", []) if isinstance(initial_state, dict) else getattr(initial_state, 'messages', []),
-                "errors": [f"Unexpected graph result type: {type(result)}"],
-                "final_response": "Sorry, I encountered an error processing your request."
-            }
-        
+        result = await graph.ainvoke(state, config=config)
+        return result
     except Exception as e:
         logger.error(f"Error in graph processing: {e}")
+        # Return error state
         return {
             "session_id": session_id,
             "user_id": user_id,
-            "messages": initial_state.get("messages", []) if isinstance(initial_state, dict) else getattr(initial_state, 'messages', []),
+            "messages": state.get("messages", []) if isinstance(state, dict) else getattr(state, 'messages', []),
             "errors": [f"Graph processing failed: {e}"],
             "final_response": "Sorry, I encountered an error processing your request."
         }
 
-
-async def process_with_streaming(
-    graph: Any,  # Compiled graph from create_agent_graph
-    session_id: UUID,
-    user_message: str,
-    user_id: str = None
-):
-    """Process a user message through the agent graph with rich event streaming.
-    
-    Yields detailed events including node start/finish, tool calls, state updates, etc.
-    Provides much richer telemetry than basic astream().
-    Includes tags for better tracing and observability.
-    """
-    
-    # Create initial state with agent_turns initialized
-    initial_state = AgentState(
-        session_id=session_id,
-        user_id=user_id,
+async def run_stream(graph, session_id: UUID, user_message: str, user_id: str | None = None):
+    """Stream events from the ReAct graph execution."""
+    state = AgentState(
+        session_id=session_id, 
+        user_id=user_id, 
         messages=[HumanMessage(content=user_message)],
-        agent_turns={}  # Initialize agent_turns to avoid KeyError
+        agent_turns={}  # Initialize to avoid KeyError
     )
     
-    # Configuration for checkpointing with thread_id, tags, and metadata for tracing
+    # Configuration for checkpointing with thread_id
     config = {
         "configurable": {
             "thread_id": str(session_id),
@@ -374,19 +215,10 @@ async def process_with_streaming(
     }
     
     try:
-        # Stream detailed events from graph execution
-        # astream_events provides: node start/finish, tool calls, state updates, errors, etc.
-        async for event in graph.astream_events(
-            initial_state, 
-            config=config,
-            version="v1"  # Specify event format version
-        ):
-            yield event  # Rich event with type, data, metadata
-            
-        logger.debug(f"Graph event streaming completed for session {session_id}")
-        
+        async for chunk in graph.astream(state, config=config):
+            yield chunk
     except Exception as e:
-        logger.error(f"Error in graph event streaming: {e}")
+        logger.error(f"Error in graph streaming: {e}")
         yield {
             "event": "error",
             "data": {
@@ -397,30 +229,22 @@ async def process_with_streaming(
             }
         }
 
+# Legacy function names for backwards compatibility
+async def process_with_graph(graph, session_id: UUID, user_message: str, user_id: str = None) -> dict:
+    """Legacy wrapper for run_once that returns dict instead of AgentState."""
+    result = await run_once(graph, session_id, user_message, user_id)
+    # Ensure result is a dict for backwards compatibility
+    if hasattr(result, '__dict__'):
+        return result.__dict__
+    return result
 
-async def process_with_filtered_streaming(
-    graph: Any,  # Compiled graph from create_agent_graph
-    session_id: UUID,
-    user_message: str,
-    user_id: str = None,
-    include_events: List[str] = None
-):
-    """Process with event streaming, filtering for specific event types.
-    
-    Args:
-        graph: Compiled LangGraph
-        session_id: Session identifier
-        user_message: User's message
-        user_id: Optional user identifier
-        include_events: List of event types to include (e.g., ['on_chain_start', 'on_tool_start'])
-    
-    Yields:
-        Filtered events based on include_events parameter
-        
-    Note:
-        Includes tags for better tracing and observability.
-    """
-    
+async def process_with_streaming(graph, session_id: UUID, user_message: str, user_id: str = None):
+    """Legacy wrapper for run_stream."""
+    async for chunk in run_stream(graph, session_id, user_message, user_id):
+        yield chunk
+
+async def process_with_filtered_streaming(graph, session_id: UUID, user_message: str, user_id: str = None, include_events: List[str] = None):
+    """Legacy wrapper for filtered streaming."""
     if include_events is None:
         include_events = [
             'on_chain_start',
@@ -431,19 +255,14 @@ async def process_with_filtered_streaming(
             'on_chat_model_stream'
         ]
     
-    async for event in process_with_streaming(graph, session_id, user_message, user_id):
+    async for event in run_stream(graph, session_id, user_message, user_id):
         # Filter events based on type
         event_type = event.get('event', '')
         if event_type in include_events or event_type == 'error':
             yield event
 
-
 def coerce_to_agent_state(state_dict: dict, session_id: UUID = None, user_id: str = None) -> AgentState:
-    """Defensively coerce a state dictionary to AgentState for HTTP layer if needed.
-    
-    Only use this if your HTTP layer requires AgentState objects.
-    Handles missing fields gracefully with defaults.
-    """
+    """Defensively coerce a state dictionary to AgentState for HTTP layer if needed."""
     try:
         # Extract known fields, provide defaults for missing ones
         coerced_data = {}

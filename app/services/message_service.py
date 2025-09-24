@@ -29,7 +29,7 @@ class MessageService:
     async def _get_graph(self):
         """Get the compiled graph, creating it if necessary."""
         if self._graph is None:
-            self._graph = await create_agent_graph()
+            self._graph = create_agent_graph()
         return self._graph
     
     async def list_messages(self, session_id: UUID, limit: int = 50) -> List[MessageOut]:

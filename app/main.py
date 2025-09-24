@@ -84,6 +84,8 @@ allowed_origins = [
     "http://localhost:8080",
     "http://127.0.0.1:3000",
     "http://127.0.0.1:8080",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
 ]
 
 if settings.app_env == "dev":
@@ -157,7 +159,6 @@ async def get_config(request_id: str = Depends(get_request_id)) -> dict:
             "jira_enabled": settings.jira_enabled,
             "confluence_enabled": settings.confluence_enabled,
             "google_enabled": settings.google_enabled,
-            "linearb_enabled": settings.linearb_enabled,
             "openai_enabled": settings.openai_enabled,
             "langsmith_enabled": settings.langsmith_enabled,
             "scheduler_enabled": settings.scheduler_enabled,

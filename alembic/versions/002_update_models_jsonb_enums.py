@@ -17,15 +17,18 @@ depends_on = None
 
 
 def upgrade() -> None:
-    # Create message_role enum type
-    message_role_enum = postgresql.ENUM('user', 'agent', 'system', name='message_role')
+    # Create message_role enum type with uppercase values to match Python enum
+    message_role_enum = postgresql.ENUM('USER', 'AGENT', 'TOOL', 'SYSTEM', name='message_role')
     message_role_enum.create(op.get_bind())
     
     # Update messages table
     # 1. Convert JSON to JSONB for meta_data
     op.execute("ALTER TABLE messages ALTER COLUMN meta_data TYPE jsonb USING meta_data::jsonb")
     
-    # 2. Convert role column to use enum
+    # 2. First normalize any lowercase role values to uppercase
+    op.execute("UPDATE messages SET role = UPPER(role)")
+    
+    # 3. Convert role column to use enum
     op.execute("ALTER TABLE messages ALTER COLUMN role TYPE message_role USING role::message_role")
     
     # 3. Add unique constraint on (session_id, seq_no)
@@ -71,5 +74,5 @@ def downgrade() -> None:
     op.execute("ALTER TABLE messages ALTER COLUMN role TYPE varchar(20) USING role::varchar(20)")
     
     # Drop enum type
-    message_role_enum = postgresql.ENUM('user', 'agent', 'system', name='message_role')
+    message_role_enum = postgresql.ENUM('USER', 'AGENT', 'TOOL', 'SYSTEM', name='message_role')
     message_role_enum.drop(op.get_bind())

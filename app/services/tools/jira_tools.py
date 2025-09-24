@@ -1,78 +1,20 @@
 # app/services/tools/jira_tools.py
 from __future__ import annotations
 
-import asyncio
 from typing import Any, Dict, Optional
 from pydantic import BaseModel, Field, conint
 from langchain_core.tools import tool
-from langchain_community.utilities.jira import JiraAPIWrapper
 
-from app.config import settings
+from app.services.integrations.jira_client import jira_client
 from app.logging import get_logger
 
 logger = get_logger(__name__)
 
 # -----------------------------
-# Core helpers (client, retry, normalize, transitions)
+# Constants
 # -----------------------------
 
 DEFAULT_FIELDS = "summary,status,assignee,issuetype,priority,updated"
-
-def _jira_client() -> JiraAPIWrapper:
-    if not getattr(settings, "jira_enabled", False):
-        raise RuntimeError("Jira not configured/enabled")
-    return JiraAPIWrapper(
-        jira_instance_url=settings.jira_base_url,
-        jira_username=settings.jira_email,
-        jira_api_token=settings.jira_token,
-        jira_cloud=True,
-    )
-
-async def _with_timeout(coro, timeout_s: float = 30):
-    """Run a coroutine with a hard timeout."""
-    async with asyncio.timeout(timeout_s):
-        return await coro
-
-async def _retry(coro_fn, *, retries: int = 2, backoff: float = 0.5, timeout_s: float = 30):
-    """Retry a coroutine factory with exponential backoff and outer timeout."""
-    last_err = None
-    for i in range(retries + 1):
-        try:
-            return await _with_timeout(coro_fn(), timeout_s=timeout_s)
-        except Exception as e:
-            last_err = e
-            if i < retries:
-                delay = (i + 1) * backoff
-                logger.warning(f"Jira op failed (attempt {i+1}/{retries+1}): {e}. Retrying in {delay}s.")
-                await asyncio.sleep(delay)
-    raise last_err
-
-def _issue_url(key: str) -> str:
-    base = settings.jira_base_url.rstrip("/")
-    return f"{base}/browse/{key}"
-
-def _norm_issue(issue) -> Dict[str, Any]:
-    """Normalize jira-python Issue to a lean dict."""
-    f = issue.fields
-    assignee = getattr(f, "assignee", None)
-    return {
-        "key": issue.key,
-        "summary": getattr(f, "summary", None),
-        "status": getattr(getattr(f, "status", None), "name", None),
-        "assignee": getattr(assignee, "displayName", None) if assignee else None,
-        "issue_type": getattr(getattr(f, "issuetype", None), "name", None),
-        "priority": getattr(getattr(f, "priority", None), "name", None),
-        "updated": getattr(f, "updated", None),
-        "url": _issue_url(issue.key),
-    }
-
-async def _get_transition_id(client: JiraAPIWrapper, issue_key: str, name_or_id: str) -> Optional[str]:
-    """Accepts transition name or id; always returns a valid id if available."""
-    transitions = await asyncio.to_thread(client.jira.transitions, issue_key)
-    for t in transitions:
-        if t["id"] == name_or_id or t["name"].lower() == name_or_id.lower():
-            return t["id"]
-    return None
 
 # -----------------------------
 # Schemas (structured args)
@@ -127,17 +69,12 @@ async def jira_search(*args, **kwargs) -> Dict[str, Any]:
             # Convert kwargs to SearchJQLArgs
             search_args = SearchJQLArgs(**kwargs)
         
-        client = _jira_client()
-        async def _run():
-            issues = await asyncio.to_thread(
-                client.jira.search_issues,
-                search_args.jql,
-                maxResults=search_args.max_results,
-                fields=search_args.fields,
-            )
-            return [ _norm_issue(i) for i in issues ]
-        hits = await _retry(_run)
-        return {"ok": True, "jql": search_args.jql, "count": len(hits), "issues": hits}
+        issues = await jira_client.search(
+            jql=search_args.jql,
+            max_results=search_args.max_results,
+            fields=search_args.fields
+        )
+        return {"ok": True, "jql": search_args.jql, "count": len(issues), "issues": issues}
     except Exception as e:
         logger.error(f"jira_search error: {e}")
         jql = search_args.jql if 'search_args' in locals() else kwargs.get('jql', 'unknown')
@@ -154,19 +91,11 @@ async def jira_get_issue(*args, **kwargs) -> Dict[str, Any]:
             # Convert kwargs to GetIssueArgs
             issue_args = GetIssueArgs(**kwargs)
         
-        client = _jira_client()
-        async def _run():
-            issue = await asyncio.to_thread(
-                client.jira.issue,
-                issue_args.key,
-                fields=issue_args.fields,
-            )
-            data = _norm_issue(issue)
-            if "description" in issue_args.fields.split(","):
-                data["description"] = getattr(issue.fields, "description", None)
-            return data
-        data = await _retry(_run)
-        return {"ok": True, "issue": data}
+        issue = await jira_client.get_issue(
+            key=issue_args.key,
+            fields=issue_args.fields
+        )
+        return {"ok": True, "key": issue_args.key, "issue": issue}
     except Exception as e:
         logger.error(f"jira_get_issue error: {e}")
         key = issue_args.key if 'issue_args' in locals() else kwargs.get('key', 'unknown')
@@ -183,12 +112,8 @@ async def jira_list_transitions(*args, **kwargs) -> Dict[str, Any]:
             # Convert kwargs to ListTransitionsArgs
             trans_args = ListTransitionsArgs(**kwargs)
         
-        client = _jira_client()
-        async def _run():
-            trans = await asyncio.to_thread(client.jira.transitions, trans_args.key)
-            return [{"id": t["id"], "name": t["name"]} for t in trans]
-        tlist = await _retry(_run)
-        return {"ok": True, "key": trans_args.key, "transitions": tlist}
+        transitions = await jira_client.list_transitions(trans_args.key)
+        return {"ok": True, "key": trans_args.key, "transitions": transitions}
     except Exception as e:
         logger.error(f"jira_list_transitions error: {e}")
         key = trans_args.key if 'trans_args' in locals() else kwargs.get('key', 'unknown')
@@ -220,110 +145,134 @@ async def jira_create_issue(*args, **kwargs) -> Dict[str, Any]:
                 },
                 "message": "Confirm by setting dry_run=False."
             }
-        client = _jira_client()
-        payload = {
-            "project": {"key": create_args.project_key},
-            "summary": create_args.summary,
-            "description": create_args.description,
-            "issuetype": {"name": create_args.issue_type},
-        }
-        async def _run():
-            new = await asyncio.to_thread(client.jira.create_issue, fields=payload)
-            return {"key": new.key, "url": _issue_url(new.key)}
-        res = await _retry(_run)
-        return {"ok": True, "created": res}
+        
+        result = await jira_client.create_issue(
+            project_key=create_args.project_key,
+            summary=create_args.summary,
+            description=create_args.description,
+            issue_type=create_args.issue_type
+        )
+        return {"ok": True, "action": "create_issue", "created": result}
     except Exception as e:
         logger.error(f"jira_create_issue error: {e}")
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "action": "create_issue", "error": str(e)}
 
 @tool("jira_update_issue", args_schema=UpdateIssueArgs)
 async def jira_update_issue(*args, **kwargs) -> Dict[str, Any]:
     """Update issue fields. Requires dry_run=False after preview."""
     try:
-        if args.dry_run:
+        # Handle both direct args and keyword args
+        if args and isinstance(args[0], UpdateIssueArgs):
+            update_args = args[0]
+        else:
+            # Convert kwargs to UpdateIssueArgs
+            update_args = UpdateIssueArgs(**kwargs)
+        
+        if update_args.dry_run:
             return {
                 "ok": False, "needs_confirmation": True, "action": "update_issue",
-                "preview": {"key": args.key, "fields": args.fields},
+                "preview": {"key": update_args.key, "fields": update_args.fields},
                 "message": "Confirm by setting dry_run=False."
             }
-        client = _jira_client()
-        async def _run():
-            issue = await asyncio.to_thread(client.jira.issue, args.key)
-            await asyncio.to_thread(issue.update, fields=args.fields)
-            return True
-        await _retry(_run)
-        return {"ok": True, "updated": {"key": args.key}}
+        
+        await jira_client.update_issue(update_args.key, update_args.fields)
+        return {"ok": True, "action": "update_issue", "updated": {"key": update_args.key}}
     except Exception as e:
         logger.error(f"jira_update_issue error: {e}")
-        return {"ok": False, "error": str(e), "key": args.key}
+        key = update_args.key if 'update_args' in locals() else kwargs.get('key', 'unknown')
+        return {"ok": False, "action": "update_issue", "error": str(e), "key": key}
 
 @tool("jira_transition_issue", args_schema=TransitionIssueArgs)
 async def jira_transition_issue(*args, **kwargs) -> Dict[str, Any]:
     """Transition an issue by transition name or id. Requires dry_run=False."""
     try:
-        client = _jira_client()
-        tid = await _get_transition_id(client, args.key, args.transition)
-        if not tid:
-            return {"ok": False, "error": f"Transition '{args.transition}' not available for {args.key}."}
-        if args.dry_run:
-            return {
-                "ok": False, "needs_confirmation": True, "action": "transition_issue",
-                "preview": {"key": args.key, "transition_id": tid, "transition": args.transition},
-                "message": "Confirm by setting dry_run=False."
-            }
-        async def _run():
-            await asyncio.to_thread(client.jira.transition_issue, args.key, tid)
-            return True
-        await _retry(_run)
-        return {"ok": True, "transitioned": {"key": args.key, "transition_id": tid}}
+        # Handle both direct args and keyword args
+        if args and isinstance(args[0], TransitionIssueArgs):
+            trans_args = args[0]
+        else:
+            # Convert kwargs to TransitionIssueArgs
+            trans_args = TransitionIssueArgs(**kwargs)
+        
+        if trans_args.dry_run:
+            # Get available transitions for preview
+            try:
+                transitions = await jira_client.list_transitions(trans_args.key)
+                available_transition = next(
+                    (t for t in transitions if t["name"].lower() == trans_args.transition.lower() or t["id"] == trans_args.transition),
+                    None
+                )
+                if not available_transition:
+                    return {
+                        "ok": False, 
+                        "error": f"Transition '{trans_args.transition}' not available for {trans_args.key}",
+                        "key": trans_args.key,
+                        "available_transitions": transitions
+                    }
+                return {
+                    "ok": False, "needs_confirmation": True, "action": "transition_issue",
+                    "preview": {
+                        "key": trans_args.key, 
+                        "transition_id": available_transition["id"], 
+                        "transition": available_transition["name"]
+                    },
+                    "message": "Confirm by setting dry_run=False."
+                }
+            except Exception as e:
+                return {"ok": False, "error": f"Could not preview transition: {str(e)}", "key": trans_args.key}
+        
+        await jira_client.transition_issue(trans_args.key, trans_args.transition)
+        return {"ok": True, "action": "transition_issue", "transitioned": {"key": trans_args.key, "transition": trans_args.transition}}
     except Exception as e:
         logger.error(f"jira_transition_issue error: {e}")
-        return {"ok": False, "error": str(e), "key": args.key}
+        key = trans_args.key if 'trans_args' in locals() else kwargs.get('key', 'unknown')
+        return {"ok": False, "action": "transition_issue", "error": str(e), "key": key}
 
 @tool("jira_comment_issue", args_schema=CommentIssueArgs)
 async def jira_comment_issue(*args, **kwargs) -> Dict[str, Any]:
     """Add a comment to an issue. Requires dry_run=False."""
     try:
-        if args.dry_run:
+        # Handle both direct args and keyword args
+        if args and isinstance(args[0], CommentIssueArgs):
+            comment_args = args[0]
+        else:
+            # Convert kwargs to CommentIssueArgs
+            comment_args = CommentIssueArgs(**kwargs)
+        
+        if comment_args.dry_run:
             return {
                 "ok": False, "needs_confirmation": True, "action": "comment_issue",
-                "preview": {"key": args.key, "comment": args.comment},
+                "preview": {"key": comment_args.key, "comment": comment_args.comment},
                 "message": "Confirm by setting dry_run=False."
             }
-        client = _jira_client()
-        async def _run():
-            await asyncio.to_thread(client.jira.add_comment, args.key, args.comment)
-            return True
-        await _retry(_run)
-        return {"ok": True, "commented": {"key": args.key}}
+        
+        await jira_client.comment_issue(comment_args.key, comment_args.comment)
+        return {"ok": True, "action": "comment_issue", "commented": {"key": comment_args.key}}
     except Exception as e:
         logger.error(f"jira_comment_issue error: {e}")
-        return {"ok": False, "error": str(e), "key": args.key}
+        key = comment_args.key if 'comment_args' in locals() else kwargs.get('key', 'unknown')
+        return {"ok": False, "action": "comment_issue", "error": str(e), "key": key}
 
+
+# -----------------------------
+# Tool Registry Factories
+# -----------------------------
 
 def get_jira_read_entries():
     """Get Jira read-only tool entries for the registry."""
     from .metadata import ToolMetadata
     
+    base_meta = ToolMetadata(
+        capabilities=["jira", "retrieval", "general"],
+        vendor="atlassian",
+        rate_limit_per_minute=100,
+        timeout_seconds=30,
+        read_write="read"
+    )
+    
     return [
-        (lambda: jira_search, ToolMetadata(
-            capabilities=["jira", "retrieval", "general"],
-            vendor="atlassian",
-            rate_limit_per_minute=100,
-            timeout_seconds=30
-        )),
-        (lambda: jira_get_issue, ToolMetadata(
-            capabilities=["jira", "retrieval", "general"],
-            vendor="atlassian",
-            rate_limit_per_minute=100,
-            timeout_seconds=30
-        )),
-        (lambda: jira_list_transitions, ToolMetadata(
-            capabilities=["jira", "retrieval", "general"],
-            vendor="atlassian",
-            rate_limit_per_minute=100,
-            timeout_seconds=30
-        )),
+        (lambda: jira_search, base_meta),
+        (lambda: jira_get_issue, base_meta),
+        (lambda: jira_list_transitions, base_meta),
     ]
 
 
@@ -331,29 +280,17 @@ def get_jira_write_entries():
     """Get Jira write tool entries for the registry."""
     from .metadata import ToolMetadata
     
+    base_meta = ToolMetadata(
+        capabilities=["jira"],
+        vendor="atlassian",
+        rate_limit_per_minute=20,
+        timeout_seconds=30,
+        read_write="write"
+    )
+    
     return [
-        (lambda: jira_create_issue, ToolMetadata(
-            capabilities=["jira"],
-            vendor="atlassian",
-            rate_limit_per_minute=20,
-            timeout_seconds=30
-        )),
-        (lambda: jira_update_issue, ToolMetadata(
-            capabilities=["jira"],
-            vendor="atlassian",
-            rate_limit_per_minute=20,
-            timeout_seconds=30
-        )),
-        (lambda: jira_transition_issue, ToolMetadata(
-            capabilities=["jira"],
-            vendor="atlassian",
-            rate_limit_per_minute=20,
-            timeout_seconds=30
-        )),
-        (lambda: jira_comment_issue, ToolMetadata(
-            capabilities=["jira"],
-            vendor="atlassian",
-            rate_limit_per_minute=20,
-            timeout_seconds=30
-        )),
+        (lambda: jira_create_issue, base_meta),
+        (lambda: jira_update_issue, base_meta),
+        (lambda: jira_transition_issue, base_meta),
+        (lambda: jira_comment_issue, base_meta),
     ]
