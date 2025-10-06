@@ -6,6 +6,7 @@ from typing import Literal
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 
+from app.config import settings
 from app.logging import get_logger
 from app.models import AsyncSessionLocal
 from app.repositories.memory_repository import MemoryRepository
@@ -172,7 +173,10 @@ async def memory_get(key: str, owner_scope: str = "user", owner_key: str = "anon
 
 @tool("memory_search", args_schema=MemorySearchInput)
 async def memory_search(query: str, owner_scope: str = "user", owner_key: str = "anonymous", limit: int = 5) -> dict:
-    """Search memories using semantic similarity based on embeddings."""
+    """
+    Semantic search over user/project memory.
+    Returns: {"ok": True, "count": N, "hits": [{"key": str, "value": Any, "score": float, "owner_key": str | None, "metadata": dict | None}, ...]}
+    """
     try:
         # Resolve owner from context
         owner_key = _get_owner_from_context(owner_key)
@@ -180,9 +184,10 @@ async def memory_search(query: str, owner_scope: str = "user", owner_key: str = 
         if not embedding_service.enabled:
             return {
                 "ok": False,
-                "action": "search",
                 "error": "Semantic search not available (embeddings disabled)",
-                "query": query
+                "query": query,
+                "count": 0,
+                "hits": []
             }
             
         async with AsyncSessionLocal() as db:
@@ -194,43 +199,73 @@ async def memory_search(query: str, owner_scope: str = "user", owner_key: str = 
             # Search similar memories
             similar_results = await repo.search_similar(owner_scope, owner_key, query_embedding, limit)
             
-            if similar_results:
-                results = []
-                for result in similar_results:
-                    memory = result["memory"]
-                    distance = result["distance"]
-                    value = memory.value.get("value", "")
-                    results.append({
-                        "key": memory.key, 
-                        "value": value,
-                        "distance": distance,
-                        "created_at": memory.created_at.isoformat() if memory.created_at else None,
-                        "updated_at": memory.updated_at.isoformat() if memory.updated_at else None
-                    })
+            # Build hits with FULL value included
+            hits = []
+            candidates_for_nli = []
+            
+            for result in similar_results[:limit]:
+                memory = result["memory"]
+                distance = result["distance"]
+                value = memory.value.get("value", "")
                 
-                logger.debug("Found %d similar memories for query: %s", len(similar_results), query)
-                return {
-                    "ok": True,
-                    "action": "search",
-                    "query": query,
-                    "count": len(similar_results),
-                    "results": results,
-                    "owner": {"scope": owner_scope, "key": owner_key}
+                # Convert distance to score (higher is better, distance is lower is better)
+                # Assuming distance is in range [0, 2] for cosine distance
+                score = max(0.0, 1.0 - (distance / 2.0)) if distance is not None else 0.0
+                
+                hit = {
+                    "key": memory.key,
+                    "value": value,             # <---- include full value
+                    "score": float(score),      # normalize to 0-1 range
+                    "owner_key": owner_key,
+                    "metadata": {
+                        "created_at": memory.created_at.isoformat() if memory.created_at else None,
+                        "updated_at": memory.updated_at.isoformat() if memory.updated_at else None,
+                        "distance": distance  # Keep original distance for debugging
+                    }
                 }
-            else:
-                logger.debug("No similar memories found for query: %s", query)
-                return {
-                    "ok": True,
-                    "action": "search",
-                    "query": query,
-                    "count": 0,
-                    "results": [],
-                    "owner": {"scope": owner_scope, "key": owner_key}
-                }
+                
+                hits.append(hit)
+                candidates_for_nli.append(f"{memory.key}: {value}")
+            
+            # Apply NLI filtering if enabled
+            if hits and candidates_for_nli:
+                try:
+                    from app.services.nli_service import nli_service
+                    
+                    # Batch evaluate relevance with scores
+                    nli_results = await nli_service.batch_is_relevant_with_scores(query, candidates_for_nli)
+                    
+                    # Filter hits based on NLI results
+                    filtered_hits = []
+                    filtered_count = 0
+                    
+                    for hit, candidate, nli_result in zip(hits, candidates_for_nli, nli_results):
+                        if nli_result.is_relevant:
+                            # Add NLI score to metadata for telemetry
+                            hit["metadata"]["nli_score"] = nli_result.score
+                            filtered_hits.append(hit)
+                        else:
+                            filtered_count += 1
+                            logger.info(
+                                f"NLI filtered out candidate '{hit['key']}={hit['value'][:50]}...' "
+                                f"for query '{query}' (score={nli_result.score:.3f} < {settings.memory_nli_threshold})"
+                            )
+                    
+                    hits = filtered_hits
+                    
+                    if filtered_count > 0:
+                        logger.info(f"NLI filtered out {filtered_count}/{len(nli_results)} candidates for query: {query}")
+                        
+                except Exception as e:
+                    logger.warning(f"NLI filtering failed, returning unfiltered results: {e}")
+                    # Continue with unfiltered hits
+            
+            logger.debug("Found %d similar memories for query: %s (after NLI filtering)", len(hits), query)
+            return {"ok": True, "count": len(hits), "hits": hits}
                 
     except Exception as e:
         logger.error(f"Error searching memories: {e}")
-        return {"ok": False, "error": str(e), "action": "search"}
+        return {"ok": False, "error": str(e), "count": 0, "hits": []}
 
 
 @tool("memory_forget", args_schema=MemoryForgetInput)

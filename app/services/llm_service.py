@@ -48,6 +48,16 @@ class LLMService:
         if provider not in ["OPENAI", "VERTEX", "BEDROCK"]:
             raise ValueError(f"Unsupported provider: {provider}. Must be one of: OPENAI, VERTEX, BEDROCK")
         
+        # Validate OpenAI model names
+        if provider == "OPENAI":
+            valid_models = [
+                "gpt-4o", "gpt-4o-mini", "gpt-4", "gpt-4-turbo", 
+                "gpt-3.5-turbo", "gpt-3.5-turbo-16k"
+            ]
+            if model not in valid_models:
+                logger.warning(f"Model '{model}' may not be valid for OpenAI. Valid models: {valid_models}")
+                # Don't fail, just warn - OpenAI may have newer models
+        
         return provider, model
     
     def get_llm(self, agent_type: Optional[AgentType] = None) -> BaseChatModel:
@@ -88,9 +98,13 @@ class LLMService:
                     model=model_name,
                     api_key=settings.openai_api_key,
                     max_tokens=settings.max_tokens,
-                    temperature=0.7
+                    temperature=0.7,
+                    # Performance optimizations
+                    request_timeout=30,  # Reduce from default 60s
+                    max_retries=1,       # Reduce from default 2
+                    streaming=False      # Disable streaming for function calls
                 )
-                logger.info(f"Initialized OpenAI LLM: {model_name}")
+                logger.info(f"Initialized OpenAI LLM: {model_name} (optimized for speed)")
                 return llm
             except ImportError:
                 logger.error("langchain-openai not available")

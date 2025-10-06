@@ -10,7 +10,6 @@ from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 
 from app.logging import get_logger
-from app.services.tools.registry import tool_registry
 
 logger = get_logger(__name__)
 
@@ -27,7 +26,7 @@ class EnterpriseRetrievalArgs(BaseModel):
 @tool("enterprise_retrieval", args_schema=EnterpriseRetrievalArgs)
 async def enterprise_retrieval(
     query: str,
-    exclude: List[str] = None,
+    exclude: List[str] = [],
     time_budget_s: int = 6,
     top_k: int = 5,
     prefer: Optional[str] = None
@@ -49,7 +48,8 @@ async def enterprise_retrieval(
     exclude = exclude or []
     
     try:
-        # Get available sources, excluding specified ones
+        # Get available sources, excluding specified ones (lazy import to avoid circular dependency)
+        from app.services.tools.registry import tool_registry
         all_handles = tool_registry.get_sources("search")
         handles = [h for h in all_handles if h.spec().id not in exclude]
         

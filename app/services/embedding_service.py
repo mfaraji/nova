@@ -124,6 +124,11 @@ class EmbeddingService:
         if self._provider is None:
             self._provider = _make_provider()
         return self._provider
+    
+    @property
+    def dimensions(self) -> int:
+        """Get the embedding dimensions for the configured provider."""
+        return self.provider.dimensions
 
     def _prep(self, s: str) -> str:
         s = (s or "").strip()
@@ -133,9 +138,20 @@ class EmbeddingService:
         if not self.enabled: return None
         t = self._prep(text)
         if not t: return None
+        
+        import time
+        from app.logging import get_logger
+        logger = get_logger(__name__)
+        
+        embed_start = time.time()
         try:
-            return await self.provider.embed_one(t)
-        except Exception:
+            result = await self.provider.embed_one(t)
+            embed_time = (time.time() - embed_start) * 1000
+            logger.info(f"🔧 EMBEDDING_TIMING: embed_text={embed_time:.1f}ms (chars={len(t)}, provider={self.provider.model})")
+            return result
+        except Exception as e:
+            embed_time = (time.time() - embed_start) * 1000
+            logger.warning(f"🔧 EMBEDDING_TIMING: embed_text={embed_time:.1f}ms -> FAILED: {e}")
             return None
 
     async def embed_batch(self, texts: List[str]) -> List[Optional[List[float]]]:

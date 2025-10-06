@@ -1,11 +1,9 @@
-# app/services/graph/graph.py
 from __future__ import annotations
 import os
 from typing import Dict, Any, List, Optional
 from uuid import UUID
 
 from langgraph.graph import StateGraph, END
-from langgraph.prebuilt import ToolNode
 from langchain_core.messages import BaseMessage, HumanMessage
 import psycopg
 from psycopg.rows import dict_row
@@ -93,10 +91,145 @@ async def create_react_graph(llm=None):
     Args:
         llm: Optional LLM instance (for backwards compatibility, ignored in ReAct architecture)
     """
-    # 1) Prepare LLM and toolbox
+    # 1) Prepare LLM 
     supervisor_llm = llm_service.get_agent_llm("supervisor")
-    tools = tool_registry.get_tools_for_capability("general")  # Use available method
-    tool_node = ToolNode(tools)
+    
+    # Get core tools that are always available
+    core_tools = tool_registry.core_tools()
+    
+    # Create a dynamic tool node that can handle both core and catalog tools
+    async def dynamic_tool_node(state: AgentState) -> Dict[str, Any]:
+        """Dynamic tool node that can instantiate tools on-demand."""
+        from langchain_core.messages import ToolMessage
+        
+        messages = state.get("messages", [])
+        if not messages:
+            return {"messages": []}
+        
+        last_message = messages[-1]
+        if not hasattr(last_message, 'tool_calls') or not last_message.tool_calls:
+            return {"messages": []}
+        
+        tool_responses = []
+        for tool_call in last_message.tool_calls:
+            tool_name = tool_call["name"]
+            tool_args = tool_call.get("args", {})
+            tool_call_id = tool_call.get("id", "")
+            
+            # Validate that required arguments are provided
+            if not tool_args:
+                tool_message = ToolMessage(
+                    content=f"Error: Tool '{tool_name}' called with empty arguments. All tools require proper parameters.",
+                    tool_call_id=tool_call_id,
+                    name=tool_name
+                )
+                tool_responses.append(tool_message)
+                continue
+            
+            # Start timing for telemetry
+            import time
+            start_time = time.time()
+            success = False
+            
+            try:
+                # Try to find tool in core tools first
+                tool_instance = None
+                for tool in core_tools:
+                    if tool.name == tool_name:
+                        tool_instance = tool
+                        break
+                
+                # If not found in core tools, try static registry
+                if not tool_instance:
+                    tool_instance = tool_registry.instantiate(tool_name)
+                
+                # If still not found, try database catalog
+                if not tool_instance:
+                    tool_instance = await tool_registry.instantiate_from_catalog(tool_name)
+                
+                if tool_instance:
+                    # Execute the tool
+                    result = await tool_instance.ainvoke(tool_args)
+                    success = True
+                    
+                    tool_message = ToolMessage(
+                        content=str(result),
+                        tool_call_id=tool_call_id,
+                        name=tool_name
+                    )
+                else:
+                    # Tool not found
+                    tool_message = ToolMessage(
+                        content=f"Error: Tool '{tool_name}' not found",
+                        tool_call_id=tool_call_id,
+                        name=tool_name
+                    )
+                
+                tool_responses.append(tool_message)
+                
+            except Exception as e:
+                logger.error(f"Error executing tool '{tool_name}': {e}")
+                tool_message = ToolMessage(
+                    content=f"Error executing {tool_name}: {str(e)}",
+                    tool_call_id=tool_call_id,
+                    name=tool_name
+                )
+                tool_responses.append(tool_message)
+            finally:
+                # Record tool usage for MRU tracking
+                elapsed_ms = (time.time() - start_time) * 1000.0
+                try:
+                    tool_registry.record_tool_usage(tool_name, latency_ms=elapsed_ms, success=success)
+                except Exception as usage_error:
+                    logger.debug(f"Failed to record tool usage for {tool_name}: {usage_error}")
+            
+            # Record outcome for telemetry  
+            latency_ms = int((time.time() - start_time) * 1000)
+            
+            # Log to LangSmith
+            try:
+                from app.services.langsmith_service import langsmith_service
+                error_msg = None if success else str(tool_responses[-1].content) if tool_responses else "Unknown error"
+                
+                langsmith_service.log_tool_execution(
+                    tool_name=tool_name,
+                    success=success,
+                    latency_ms=latency_ms,
+                    error_message=error_msg,
+                    tool_args=tool_args,
+                    metadata={"execution_context": "dynamic_tool_node"}
+                )
+            except Exception as e:
+                logger.debug(f"Failed to log tool execution telemetry: {e}")
+                
+                # Record database stats
+                try:
+                    # Record tool usage stats (async, don't block on failure)
+                    async def record_stats():
+                        try:
+                            from app.models import AsyncSessionLocal
+                            from app.repositories.tool_repository import ToolRepository
+                            async with AsyncSessionLocal() as db:
+                                tool_repo = ToolRepository(db)
+                                # Try to find tool by name to get ID
+                                tool_record = await tool_repo.get_by_name(tool_name)
+                                if tool_record:
+                                    await tool_repo.record_outcome(tool_record.id, success, latency_ms)
+                                    await db.commit()
+                        except Exception as e:
+                            logger.debug(f"Failed to record tool stats: {e}")
+                    
+                    # Fire and forget stats recording
+                    import asyncio
+                    asyncio.create_task(record_stats())
+                    
+                    # Record MRU usage in tool registry
+                    tool_registry.record_tool_usage(tool_name, success=success, latency_ms=latency_ms)
+                    
+                except:
+                    pass  # Don't let telemetry errors break tool execution
+        
+        return {"messages": tool_responses}
 
     # 2) Build graph
     g = StateGraph(AgentState)
@@ -106,7 +239,7 @@ async def create_react_graph(llm=None):
         return await supervisor_node(state, llm=supervisor_llm)
 
     g.add_node("supervisor", _supervisor_adapter)
-    g.add_node("tools", tool_node)
+    g.add_node("tools", dynamic_tool_node)
 
     g.set_entry_point("supervisor")
 

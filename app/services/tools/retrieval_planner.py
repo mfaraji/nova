@@ -8,7 +8,6 @@ from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 
 from app.logging import get_logger
-from app.services.tools.registry import tool_registry
 
 logger = get_logger(__name__)
 
@@ -35,7 +34,8 @@ async def plan_retrieval_source(query: str, default: Optional[str] = None) -> di
         Dict with selected source_id and reasoning
     """
     try:
-        # Get all available sources
+        # Get all available sources (lazy import to avoid circular dependency)
+        from app.services.tools.registry import tool_registry
         handles = tool_registry.get_sources("search")
         
         if not handles:

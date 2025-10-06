@@ -27,6 +27,7 @@ services:
       - APP_ENV=dev
       - DATABASE_URL=postgresql+asyncpg://emagent:emagent_password@postgres:5432/emagent
       - UV_NO_CONFIG=1
+      - GOOGLE_APPLICATION_CREDENTIALS=/app/vertex-ai-key.json
     env_file:
       - .env
     depends_on:
