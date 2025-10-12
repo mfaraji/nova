@@ -432,20 +432,49 @@ class ToolRegistry:
         # 1) Core tools (stable, cached)
         core_start = time.time()
         core = []
-        for tool in self.core_tools()[:k_core]:
-            signature_json = {}
-            if hasattr(tool, 'args_schema') and tool.args_schema:
-                signature_json = tool.args_schema.schema()
-            
-            core.append(ToolSpec(
-                name=tool.name,
-                description=tool.description,
-                signature_json=signature_json,
-                sensitivity="read",
-                vendor="internal",
-                tool_factory=lambda t=tool: t  # Capture tool instance
-            ))
+        
+        # Essential tools that should ALWAYS be included (memory for user context)
+        essential_tool_names = {"memory_search", "memory_get", "memory_save"}
+        
+        all_core_tools = self.core_tools()
+        
+        # First, add essential tools
+        for tool in all_core_tools:
+            if tool.name in essential_tool_names:
+                signature_json = {}
+                if hasattr(tool, 'args_schema') and tool.args_schema:
+                    signature_json = tool.args_schema.schema()
+                
+                core.append(ToolSpec(
+                    name=tool.name,
+                    description=tool.description,
+                    signature_json=signature_json,
+                    sensitivity="read",
+                    vendor="internal",
+                    tool_factory=lambda t=tool: t  # Capture tool instance
+                ))
+        
+        # Then, add other core tools up to k_core limit
+        remaining_slots = k_core
+        for tool in all_core_tools:
+            if len(core) >= len(essential_tool_names) + remaining_slots:
+                break
+            if tool.name not in essential_tool_names:
+                signature_json = {}
+                if hasattr(tool, 'args_schema') and tool.args_schema:
+                    signature_json = tool.args_schema.schema()
+                
+                core.append(ToolSpec(
+                    name=tool.name,
+                    description=tool.description,
+                    signature_json=signature_json,
+                    sensitivity="read",
+                    vendor="internal",
+                    tool_factory=lambda t=tool: t  # Capture tool instance
+                ))
+        
         core_time = (time.time() - core_start) * 1000
+        logger.debug(f"Core tools selected ({len(core)}): {[t.name for t in core]}")
         
         # 2) MRU (most recently used tools that still exist in registry)
         mru_start = time.time()

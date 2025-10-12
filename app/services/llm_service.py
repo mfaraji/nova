@@ -32,7 +32,10 @@ class LLMService:
         agent_setting = getattr(settings, f"{agent_type}_{setting_name}", None)
         if agent_setting is None:
             global_setting = getattr(settings, f"model_{setting_name}", None)
-            return global_setting if global_setting is not None else default_value
+            result = global_setting if global_setting is not None else default_value
+            logger.info(f"🔧 Agent setting {agent_type}_{setting_name}: agent_specific=None, global={global_setting}, result={result}")
+            return result
+        logger.info(f"🔧 Agent setting {agent_type}_{setting_name}: agent_specific={agent_setting}")
         return agent_setting
     
     def _validate_provider_model(self, provider: str, model: str) -> tuple[str, str]:
@@ -91,6 +94,10 @@ class LLMService:
     def _create_llm(self, provider: ModelProvider, model_name: str) -> BaseChatModel:
         """Create LLM instance based on provider and model configuration."""
         
+        # Debug logging
+        logger.info(f"Creating LLM with provider={provider}, model_name={model_name}")
+        logger.info(f"Settings: vertex_enabled={settings.vertex_enabled}, vertex_project_id={settings.vertex_project_id}")
+        
         if provider == "OPENAI":
             try:
                 from langchain_openai import ChatOpenAI
@@ -102,7 +109,7 @@ class LLMService:
                     # Performance optimizations
                     request_timeout=30,  # Reduce from default 60s
                     max_retries=1,       # Reduce from default 2
-                    streaming=False      # Disable streaming for function calls
+                    streaming=True       # Enable streaming for better UX
                 )
                 logger.info(f"Initialized OpenAI LLM: {model_name} (optimized for speed)")
                 return llm
@@ -111,23 +118,53 @@ class LLMService:
                 raise RuntimeError("OpenAI provider not available - install langchain-openai")
         
         elif provider == "VERTEX":
+            logger.info(f"Attempting to create Vertex AI LLM...")
             if not settings.vertex_enabled:
+                logger.error(f"Vertex AI not enabled. vertex_enabled={settings.vertex_enabled}")
                 raise RuntimeError("Vertex AI not properly configured - check GCP settings")
+            
+            # Debug logging
+            logger.info(f"Creating Vertex AI LLM with model_name={model_name}, project={settings.vertex_project_id}, location={settings.vertex_location}")
             
             try:
                 from langchain_google_vertexai import ChatVertexAI
-                llm = ChatVertexAI(
-                    model_name=model_name,
-                    project=settings.vertex_project_id,
-                    location=settings.vertex_location,
-                    max_output_tokens=settings.max_tokens,
-                    temperature=0.7
-                )
-                logger.info(f"Initialized Vertex AI LLM: {model_name}")
-                return llm
-            except ImportError:
-                logger.error("langchain-google-vertexai not available")
+                logger.info("Successfully imported ChatVertexAI")
+                
+                # Try different parameter combinations based on the version
+                try:
+                    logger.info("Trying with 'model' parameter...")
+                    # Try with 'model' parameter first (newer versions)
+                    llm = ChatVertexAI(
+                        model=model_name,
+                        project=settings.vertex_project_id,
+                        location=settings.vertex_location,
+                        max_output_tokens=settings.max_tokens,
+                        temperature=0.7,
+                        streaming=True  # Enable streaming for better UX
+                    )
+                    logger.info(f"✅ SUCCESS: Initialized Vertex AI LLM with 'model' parameter: {model_name}")
+                    return llm
+                except Exception as e:
+                    logger.warning(f"❌ Failed with 'model' parameter: {e}")
+                    logger.info("Trying with 'model_name' parameter...")
+                    # Fallback to 'model_name' parameter (older versions)
+                    llm = ChatVertexAI(
+                        model_name=model_name,
+                        project=settings.vertex_project_id,
+                        location=settings.vertex_location,
+                        max_output_tokens=settings.max_tokens,
+                        temperature=0.7,
+                        streaming=True  # Enable streaming for better UX
+                    )
+                    logger.info(f"✅ SUCCESS: Initialized Vertex AI LLM with 'model_name' parameter: {model_name}")
+                    return llm
+                
+            except ImportError as e:
+                logger.error(f"langchain-google-vertexai not available: {e}")
                 raise RuntimeError("Vertex AI provider not available - install langchain-google-vertexai")
+            except Exception as e:
+                logger.error(f"Failed to create Vertex AI LLM: {e}")
+                raise
         
         elif provider == "BEDROCK":
             if not settings.bedrock_enabled:

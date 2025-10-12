@@ -9,6 +9,8 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+from langchain.callbacks.base import AsyncCallbackHandler
+from langchain_google_vertexai import ChatVertexAI
 
 from app.dependencies import get_request_id
 from app.logging import get_logger
@@ -25,6 +27,29 @@ def sse_event(event: str | None, data) -> str:
     if event:
         return f"event: {event}\ndata: {payload}\n\n"
     return f"data: {payload}\n\n"
+
+
+class SSETokenStreamer(AsyncCallbackHandler):
+    """
+    LangChain async callback that pushes tokens into an asyncio.Queue
+    for the SSE generator to consume and forward to the client.
+    """
+    def __init__(self, queue: asyncio.Queue):
+        self.queue = queue
+
+    async def on_llm_new_token(self, token: str, **kwargs):
+        # push raw token event; the SSE layer will format it
+        await self.queue.put({"type": "token", "content": token})
+
+    async def on_llm_end(self, response, **kwargs):
+        # DON'T signal end here! The LLM finishing means it finished generating
+        # the structured output (thought + action), NOT the final user-facing message.
+        # The producer will signal end after extracting and streaming the final content.
+        pass
+        
+    async def on_llm_error(self, error: Exception, **kwargs):
+        # Signal error in the token stream
+        await self.queue.put({"type": "error", "error": str(error)})
 
 
 class AssistantInfo(BaseModel):
@@ -174,102 +199,176 @@ async def chat_stream(
                             meta_data={"source": "agent_chat_ui", "streaming": True}
                         )
                         
-                        # Use streaming graph processing
-                        graph = create_agent_graph()
-                        final_response = None
-                        message_id = str(uuid4())
+                        # Use the graph for streaming to get full tool/memory support
+                        from app.services.graph.graph import create_react_graph
+                        from langchain_core.messages import HumanMessage
                         
-                        try:
-                            # Use non-streaming graph processing with timeout to detect hanging
-                            graph_task = asyncio.create_task(
-                                process_with_graph(graph, UUID(session_id), prompt)
-                            )
-                            
-                            # Wait for result with timeout
+                        # Announce streaming metadata to the client
+                        yield sse_event("data", {
+                            "type": "agent",
+                            "metadata": {"source": "agent_chat_ui", "streaming": True},
+                            "streaming": True
+                        })
+
+                        # Prepare a queue for token events from the callback
+                        token_queue: asyncio.Queue = asyncio.Queue()
+                        streamer = SSETokenStreamer(token_queue)
+                        
+                        # Start the LLM call in the background using the graph
+                        # Note: full_chunks will contain tokens from the LLM streaming callback
+                        # BUT: For supervisor with structured output, those tokens are JSON metadata
+                        # (thought + action), NOT the final user-facing content!
+                        # We'll use the final content extracted from graph result instead.
+                        full_chunks: list[str] = []
+
+                        async def graph_producer():
+                            """Run the graph and stream the final response."""
                             try:
-                                graph_result = await asyncio.wait_for(graph_task, timeout=30.0)
-                                final_response = graph_result.get("final_response") or graph_result.get("supervisor_fallback_response")
+                                logger.debug(f"Starting graph streaming for prompt: {prompt[:100]}...")
                                 
-                                # If no final_response, check if there are AI messages with content (questions/clarifications)
-                                if not final_response and "messages" in graph_result:
-                                    messages = graph_result["messages"]
-                                    for msg in reversed(messages):  # Check from most recent
-                                        if hasattr(msg, 'content') and msg.content and hasattr(msg, 'type') and msg.type == 'ai':
-                                            final_response = msg.content
-                                            break
+                                # Create the graph
+                                graph = await create_react_graph()
                                 
-                            except asyncio.TimeoutError:
-                                # Graph processing is taking too long - likely waiting for user input
-                                graph_task.cancel()
-                                yield sse_event("error", {
-                                    "error": "AI processing timeout",
-                                    "details": "The AI may be waiting for additional input or clarification"
-                                })
-                                return
-                            
-                            # If we got a response, process it
-                            if final_response:
-                                # Create agent message in database
-                                agent_message = await message_repo.create_agent_message(
-                                    message_id=uuid4(),
-                                    session_id=UUID(session_id),
-                                    content=final_response,
-                                    seq_no=next_seq_no + 1,
-                                    meta_data={"source": "agent_chat_ui", "streaming": True}
+                                # Run the graph with streaming callback
+                                # Note: The callback will receive structured output tokens (JSON),
+                                # not the final user-facing message
+                                from langchain_core.runnables import RunnableConfig
+                                config = RunnableConfig(
+                                    callbacks=[streamer],
+                                    configurable={
+                                        "thread_id": session_id,  # Required for checkpointing
+                                        "user_id": None  # TODO: Get from auth
+                                    }
                                 )
                                 
-                                # Commit to database
-                                await bg_db.commit()
+                                result = await graph.ainvoke(
+                                    {
+                                        "session_id": UUID(session_id),
+                                        "user_id": None,  # TODO: Get from auth
+                                        "messages": [HumanMessage(content=prompt)]
+                                    },
+                                    config=config
+                                )
                                 
-                                # Stream the response as tokens
-                                words = final_response.split(" ")
+                                # IMPORTANT: Clear full_chunks before extracting final content
+                                # The chunks collected so far are from structured output (JSON),
+                                # not the user-facing message!
+                                num_cleared = len(full_chunks)
+                                full_chunks.clear()
+                                logger.debug(f"Cleared {num_cleared} structured output chunks, extracting final content")
                                 
-                                # Send initial data event with metadata
-                                yield sse_event("data", {
-                                    "type": "agent",
-                                    "id": str(agent_message.id),
-                                    "metadata": agent_message.meta_data,
-                                    "streaming": True
-                                })
+                                # Extract the final response from graph result
+                                messages = result.get("messages", [])
+                                final_content = ""
+                                if messages:
+                                    last_message = messages[-1]
+                                    if hasattr(last_message, "content"):
+                                        final_content = last_message.content
+                                        logger.info(f"Graph produced final content: {len(final_content)} chars - '{final_content[:100]}...'")
+                                        
+                                        # Stream the final content for better UX
+                                        if final_content:
+                                            logger.info("Streaming final response from graph result")
+                                            # Stream in small chunks for better performance
+                                            chunk_size = 3  # characters per chunk for smoother streaming
+                                            for i in range(0, len(final_content), chunk_size):
+                                                chunk = final_content[i:i+chunk_size]
+                                                await token_queue.put({"type": "token", "content": chunk})
+                                                # Let consumer handle appending to full_chunks
+                                        else:
+                                            logger.warning("Graph completed but no content in final message")
                                 
-                                # Stream tokens
-                                for i, word in enumerate(words):
+                                logger.debug(f"Graph streaming completed. Signaling end.")
+                                # Signal end of stream
+                                await token_queue.put({"type": "end"})
+                            except Exception as e:
+                                logger.error(f"Error in graph producer: {e}")
+                                await token_queue.put({"type": "error", "error": str(e)})
+                                await token_queue.put({"type": "end"})
+
+                        # Consumer of the token queue -> yields SSE tokens to client and accumulates full text
+                        async def token_consumer():
+                            while True:
+                                evt = await token_queue.get()
+                                if evt is None:
+                                    break
+                                if evt.get("type") == "token":
+                                    tok = evt.get("content", "")
+                                    full_chunks.append(tok)
+                                    logger.debug(f"Received token: {tok[:50]}... (total chunks: {len(full_chunks)})")
+                                    # send each token to front-end
                                     yield sse_event("data", {
                                         "type": "token",
-                                        "content": word + " ",
-                                        "index": i,
-                                        "message_id": str(agent_message.id)
+                                        "content": tok,
                                     })
-                                    await asyncio.sleep(0.05)  # Realistic streaming delay
-                                
-                                # Send final complete message event
-                                yield sse_event("data", {
-                                    "type": "agent",
-                                    "content": final_response,
-                                    "id": str(agent_message.id),
-                                    "metadata": agent_message.meta_data,
-                                    "complete": True
-                                })
-                                
-                                # Send completion event
-                                yield sse_event("done", {
-                                    "ts": datetime.utcnow().timestamp(),
-                                    "message_id": str(agent_message.id),
-                                    "total_tokens": len(words)
-                                })
-                            else:
-                                # No final response - AI might be waiting or there was an issue
-                                yield sse_event("error", {
-                                    "error": "No response received from AI",
-                                    "details": "The AI may be waiting for additional input or encountered an issue"
-                                })
-                                
+                                elif evt.get("type") == "error":
+                                    logger.error(f"Token stream error: {evt.get('error')}")
+                                    yield sse_event("error", {"error": evt.get("error")})
+                                    break
+                                elif evt.get("type") == "end":
+                                    # producer finished
+                                    logger.debug(f"Stream ended. Total chunks received: {len(full_chunks)}")
+                                    break
+
+                        # Run producer and consume tokens concurrently until end
+                        producer_task = asyncio.create_task(graph_producer())
+                        consumer_iter = token_consumer().__aiter__()
+                        while True:
+                            try:
+                                chunk = await consumer_iter.__anext__()
+                                # each chunk is already an SSE-formatted string from sse_event()
+                                yield chunk
+                            except StopAsyncIteration:
+                                break
+                            except Exception as e:
+                                logger.error(f"Error consuming token stream: {e}")
+                                yield sse_event("error", {"error": str(e)})
+                                break
+
+                        # Ensure producer is done
+                        try:
+                            await producer_task
                         except Exception as e:
-                            logger.error(f"Error in streaming graph processing: {e}")
-                            yield sse_event("error", {
-                                "error": str(e),
-                                "details": "Graph processing failed"
-                            })
+                            logger.error(f"Graph producer failed: {e}")
+                            yield sse_event("error", {"error": str(e)})
+
+                        # Build full text and persist to DB (mirrors your previous logic)
+                        final_response = "".join(full_chunks)
+                        logger.info(f"Stream complete. Full response length: {len(final_response)} chars, chunks: {len(full_chunks)}")
+                        
+                        # If no content was streamed, provide a fallback message
+                        if not final_response or final_response.strip() == "":
+                            logger.warning(f"No content received from LLM streaming for session {session_id}")
+                            final_response = "I apologize, but I couldn't generate a response. Please try again."
+
+                        # Create agent message in database
+                        agent_message = await message_repo.create_agent_message(
+                            message_id=uuid4(),
+                            session_id=UUID(session_id),
+                            content=final_response,
+                            seq_no=next_seq_no + 1,
+                            meta_data={"source": "agent_chat_ui", "streaming": True}
+                        )
+                        await bg_db.commit()
+                        
+                        logger.debug(f"Created agent message {agent_message.id} with content length: {len(final_response)}")
+
+                        # Send final complete message event
+                        yield sse_event("data", {
+                            "type": "agent",
+                            "content": final_response,
+                            "id": str(agent_message.id),
+                            "metadata": agent_message.meta_data,
+                            "complete": True
+                        })
+
+                        # Send completion event
+                        yield sse_event("done", {
+                            "ts": datetime.utcnow().timestamp(),
+                            "message_id": str(agent_message.id),
+                            "total_tokens": len(full_chunks)
+                        })
+                        # -------------------- REAL LANGCHAIN STREAMING END --------------------
                         
                 except Exception as e:
                     logger.error(f"Error in chat processing: {e}")

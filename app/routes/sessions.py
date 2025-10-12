@@ -59,6 +59,21 @@ async def get_session(
     return session
 
 
+@router.delete("/{session_id}", status_code=204)
+async def delete_session(
+    session_id: UUID,
+    session_service: SessionService = Depends(get_session_service),
+    request_id: str = Depends(get_request_id)
+) -> None:
+    """Delete a session and all its messages."""
+    success = await session_service.delete_session(session_id)
+    
+    if not success:
+        raise HTTPException(status_code=404, detail="Session not found")
+    
+    return None
+
+
 # ================================
 # THREADS ENDPOINTS (LangGraph Compatible)
 # ================================

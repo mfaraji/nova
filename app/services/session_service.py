@@ -74,3 +74,17 @@ class SessionService:
         if session:
             await self.repository.update_timestamp(session)
             await self.db.commit()
+    
+    async def delete_session(self, session_id: UUID) -> bool:
+        """Delete a session and all its messages."""
+        session = await self.repository.get_by_id(session_id)
+        
+        if not session:
+            logger.warning(f"Session not found for deletion: {session_id}")
+            return False
+        
+        await self.repository.delete(session)
+        await self.db.commit()
+        
+        logger.info(f"Deleted session: {session_id}")
+        return True

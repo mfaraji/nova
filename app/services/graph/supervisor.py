@@ -270,8 +270,12 @@ async def supervisor_node(state: AgentState, llm: BaseChatModel) -> Dict[str, Li
     prompt_latency_ms = int((time.time() - prompt_start_time) * 1000)
     
     logger.info(f"🔧 SUPERVISOR_TIMING: tool_selection={selection_latency_ms}ms, prompt_generation={prompt_latency_ms}ms")
+    logger.debug(f"📋 System prompt length: {len(system_prompt)} chars")
+    logger.debug(f"📋 Shortlisted tools: {[spec.name for spec in tool_specs]}")
+    logger.debug(f"📋 System prompt excerpt: {system_prompt[:500]}...")
     
     full_messages = [SystemMessage(content=system_prompt)] + messages
+    logger.debug(f"📋 Full messages count: {len(full_messages)} (1 system + {len(messages)} user messages)")
     
     try:
         # Using with_structured_output with function_calling method to avoid schema issues
@@ -286,7 +290,8 @@ async def supervisor_node(state: AgentState, llm: BaseChatModel) -> Dict[str, Li
         
         logger.info(f"🔧 SUPERVISOR_TIMING: supervisor_node={supervisor_total_time}ms "
                    f"(tool_selection={selection_latency_ms}ms, prompt_generation={prompt_latency_ms}ms, llm_response={llm_latency_ms}ms)")
-        logger.debug(f"ReAct step - thought: {step.thought[:100]}...")
+        logger.info(f"🤔 Supervisor thought: {step.thought[:200]}...")
+        logger.info(f"⚡ Action type: {type(step.action).__name__}")
         
         # Store tool context for telemetry
         tools_context = {

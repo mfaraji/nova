@@ -34,10 +34,15 @@ async def setup_checkpointer() -> Optional[AsyncPostgresSaver]:
         if not db_url:
             logger.warning("No database URL found, checkpointing disabled")
             return None
+        
+        # Convert SQLAlchemy-style URL to psycopg-compatible URL
+        # postgresql+asyncpg://... -> postgresql://...
+        psycopg_url = db_url.replace('postgresql+asyncpg://', 'postgresql://')
+        logger.info(f"Setting up checkpointer with URL: {psycopg_url.split('@')[0]}@[REDACTED]")
             
         # Create async connection with autocommit for checkpointer
         aconn = await psycopg.AsyncConnection.connect(
-            db_url,
+            psycopg_url,
             autocommit=True,
             row_factory=dict_row
         )
