@@ -23,11 +23,13 @@ services:
     volumes:
       - .:/app
       - /app/.venv # Exclude .venv from volume mount
+      - /etc/localtime:/etc/localtime:ro # Mount system timezone
     environment:
       - APP_ENV=dev
       - DATABASE_URL=postgresql+asyncpg://emagent:emagent_password@postgres:5432/emagent
       - UV_NO_CONFIG=1
       - GOOGLE_APPLICATION_CREDENTIALS=/app/vertex-ai-key.json
+      - TZ=America/Toronto # Use Toronto timezone (EDT/EST)
     env_file:
       - .env
     depends_on:

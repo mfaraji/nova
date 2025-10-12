@@ -1,7 +1,10 @@
-from datetime import date, timedelta
+from datetime import date, timedelta, datetime, timezone
 from typing import List, Tuple, Callable
 from pydantic import BaseModel, Field
 from langchain_core.tools import tool
+import os
+import time
+from zoneinfo import ZoneInfo
 
 from .metadata import ToolMetadata
 
@@ -10,8 +13,27 @@ class DateSpanArgs(BaseModel):
 
 @tool("resolve_date_span", args_schema=DateSpanArgs)
 def resolve_date_span(span: str) -> dict:
-    """Resolve natural spans into [start,end) ISO dates (UTC, day granularity)."""
-    today = date.today()
+    """Resolve natural spans into [start,end) ISO dates (system timezone, day granularity)."""
+    # Use local timezone from TZ environment variable
+    tz_name = os.environ.get('TZ', 'UTC')
+    try:
+        # Try to parse timezone name (e.g., "America/Toronto")
+        if '/' in tz_name:
+            local_tz = ZoneInfo(tz_name)
+        else:
+            # Handle abbreviated timezone names like "EDT"
+            # For EDT, we know it's America/Toronto or America/New_York
+            if tz_name in ['EDT', 'EST']:
+                local_tz = ZoneInfo('America/Toronto')
+            else:
+                local_tz = ZoneInfo('UTC')
+    except Exception:
+        local_tz = ZoneInfo('UTC')
+    
+    # Get current time in the local timezone
+    now_utc = datetime.now(timezone.utc)
+    now_local = now_utc.astimezone(local_tz)
+    today = now_local.date()
     if span.lower() == "last month":
         # Get first day of current month
         current_month_start = today.replace(day=1)
@@ -25,6 +47,30 @@ def resolve_date_span(span: str) -> dict:
             end = date(today.year+1, 1, 1)
         else:
             end = date(today.year, today.month+1, 1)
+    elif span.lower() == "last 7 days":
+        end = today
+        start = end - timedelta(days=7)
+    elif span.lower() == "last 30 days":
+        end = today
+        start = end - timedelta(days=30)
+    elif span.lower() == "last 90 days":
+        end = today
+        start = end - timedelta(days=90)
+    elif span.lower() == "last 180 days":
+        end = today
+        start = end - timedelta(days=180)
+    elif span.lower() == "last 365 days":
+        end = today
+        start = end - timedelta(days=365)
+    elif span.lower() == "today":
+        end = today
+        start = end
+    elif span.lower() == "yesterday":
+        end = today - timedelta(days=1)
+        start = end
+    elif span.lower() == "tomorrow":
+        end = today + timedelta(days=1)
+        start = end
     else:
         # fallback: last 30 days
         end = date.today() + timedelta(days=1)

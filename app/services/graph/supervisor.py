@@ -133,12 +133,21 @@ def get_react_system_prompt(tool_specs: List) -> str:
     return f"""You are a helpful AI assistant. Your goal is to answer the user's question efficiently.
 
 To do this, you will use a ReAct process:
-1. **Thought**: Analyze the user's request and create a plan.
+1. **Thought**: Analyze the user's request and create a detailed plan with clear steps.
 2. **Action**: Either call ONE tool or provide a final answer.
+
+**Planning Process:**
+When analyzing a request, follow this mental model:
+1. What is the user asking for? (understand the goal)
+2. What context/information do I need? (identify dependencies)
+3. Do I need to check memory for user-specific context first?
+4. What is the sequence of steps to achieve the goal?
+5. What is the FIRST tool I should call?
 
 **Decision Policy:**
 - If you can answer directly from your knowledge, provide a final answer immediately.
 - For questions about user's information (like "what is my X", "my project", "my settings"), ALWAYS check memory first using memory_search before asking clarifying questions.
+- For requests that require user-specific context (like "my Jira tickets", "issues in my project"), FIRST check memory for that context, THEN use it in subsequent calls.
 - For user data lookups, call `memory_search` first. It returns full records (key, value, score).
 - Do NOT call `memory_get` if `memory_search` already returned the value you need.
 - If the request is unclear/ambiguous AND you've already checked memory, ask ONE concise clarifying question as your final answer.
@@ -165,6 +174,49 @@ For user-specific questions, search memory FIRST (returns full records with key,
 - "my confluence space" → {{"tool_name": "memory_search", "tool_input": {{"query": "confluence space"}}}}
 
 **Important**: memory_search returns complete records with values. Do NOT follow up with memory_get.
+
+**Multi-Step Planning Examples:**
+For requests that require user context, plan the full sequence in your thought, then execute step-by-step.
+CRITICAL: ALL tool calls MUST use "tool_input" to wrap parameters!
+
+Example 1: "give me jira query to get all tickets in the current sprint"
+```json
+{{
+  "thought": "User wants a JQL query for their sprint tickets. I need to: 1. Check memory for user's Jira project (memory_search) 2. Once I have the project, construct JQL with that project and current sprint 3. Call jira_search with the JQL. First step: Check memory for jira project",
+  "action": {{
+    "tool_name": "memory_search",
+    "tool_input": {{
+      "query": "jira project"
+    }}
+  }}
+}}
+```
+
+Example 2: "show me open bugs in my project"
+```json
+{{
+  "thought": "User wants open bugs. I need to: 1. Check memory for their project name (memory_search) 2. Use that project in jira_search with JQL for open bugs. First step: Check memory for project",
+  "action": {{
+    "tool_name": "memory_search",
+    "tool_input": {{
+      "query": "project"
+    }}
+  }}
+}}
+```
+
+Example 3: Once you have the project from memory, construct the JQL:
+```json
+{{
+  "thought": "I found the user's Jira project is 'DE'. Now I can construct the JQL query: project = DE AND sprint in openSprints()",
+  "action": {{
+    "tool_name": "jira_search",
+    "tool_input": {{
+      "jql": "project = DE AND sprint in openSprints()"
+    }}
+  }}
+}}
+```
 
 **Memory Operations Examples:**
 - "remember my name is John" → {{"tool_name": "memory_save", "tool_input": {{"key": "name", "value": "John"}}}}
